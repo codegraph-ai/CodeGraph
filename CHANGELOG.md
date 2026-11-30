@@ -4,6 +4,20 @@ All notable changes to CodeGraph are documented here. Versions follow
 [Semantic Versioning](https://semver.org/). Releases from 0.18.1 on are tagged
 `vX.Y.Z`; earlier ones `vscode/vX.Y.Z`.
 
+## [Unreleased]
+
+### Fixed
+
+- **Windows: ONNX Runtime download falls back to NuGet.** `microsoft/onnxruntime`
+  was removed from GitHub in November 2026, so the release URL baked into the
+  binary returns 404 and the ONNX embedding models (`bge-small`, `jina-code-v2`,
+  `granite-97m`) could not start — semantic search was silently unavailable while
+  the structural tools kept working. `ensure_ort_dll()` now retries the same
+  version from the `Microsoft.ML.OnnxRuntime` nupkg (`runtimes/win-x64/native/onnxruntime.dll`)
+  before giving up. A DLL already present next to the executable or in
+  `~/.codegraph/fastembed_cache/ort/` is still used as-is, so nothing changes for
+  working installs.
+
 ## [0.21.1] - 2026-10-10
 
 VS Code extension only; the engine stays 0.21.0.
