@@ -2745,8 +2745,21 @@ impl McpServer {
                 let mut json = serde_json::to_value(result).map_err(|e| e.to_string())?;
 
                 // Phase 2: auto-augment with indexed doc chunks if any
-                // exist. Search by filename + directory name to catch
-                // both "auth.rs" and "auth module" mentions in docs.
+                // exist and budget remains. Search by filename + directory name
+                // to catch both "auth.rs" and "auth module" mentions in docs.
+                let used_tokens = json
+                    .get("metadata")
+                    .and_then(|m| m.get("totalTokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let remaining = max_tokens.saturating_sub(used_tokens);
+                let symbol_name = json
+                    .get("primaryContext")
+                    .and_then(|p| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
                 let file_stem = path
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
@@ -2761,27 +2774,193 @@ impl McpServer {
                 } else {
                     format!("{} {}", parent_name, file_stem)
                 };
-                if !doc_query.is_empty() {
+                if remaining > 0 && !doc_query.is_empty() {
+                    // DocStore::search returns cosine similarity in [-1.0, 1.0].
+                    // Match server.rs stale-doc caution: below 0.45 is noise;
+                    // [0.45, 0.60) requires lexical overlap with file/parent/symbol;
+                    // >= 0.60 passes on strong semantic similarity alone.
+                    const MIN_DOC_SCORE: f32 = 0.45;
+                    const STRONG_DOC_SCORE: f32 = 0.60;
+                    const MIN_DOC_CONTENT_LEN: usize = 30;
+                    const MIN_TRUNCATED_CONTENT_LEN: usize = 16;
+                    const DESIGN_NOTE: &str =
+                        "Relevant sections from indexed project docs (via codegraph_index_markdown)";
+                    const GENERIC_TERMS: &[&str] = &[
+                        "src", "lib", "app", "mod", "index", "main", "test", "tests", "spec",
+                        "pkg", "cmd", "internal", "bin", "crates", "get", "set", "new", "run",
+                        "the", "and", "for",
+                    ];
+
+                    let mut query_terms: Vec<String> = Vec::new();
+                    for raw in [parent_name.as_str(), file_stem.as_str(), symbol_name.as_str()] {
+                        for tok in raw.split(|c: char| !c.is_alphanumeric()) {
+                            let lower = tok.to_ascii_lowercase();
+                            if lower.len() >= 3
+                                && !GENERIC_TERMS.contains(&lower.as_str())
+                                && !query_terms.contains(&lower)
+                            {
+                                query_terms.push(lower);
+                            }
+                        }
+                    }
+
                     if let Ok(doc_results) =
                         self.backend.memory_manager.search_docs(&doc_query, 2).await
                     {
-                        if !doc_results.is_empty() {
-                            let doc_chunks: Vec<serde_json::Value> = doc_results
-                                .iter()
-                                .map(|r| {
-                                    serde_json::json!({
-                                        "section": r.chunk.heading_path.join(" > "),
-                                        "source": r.chunk.source_file,
-                                        "content": r.chunk.content,
-                                        "score": (r.score * 1000.0).round() / 1000.0,
-                                    })
+                        let mut doc_chunks: Vec<serde_json::Value> = Vec::new();
+                        let mut design_tokens: usize = 0;
+
+                        for r in doc_results {
+                            let content = r.chunk.content.trim();
+                            if content.len() < MIN_DOC_CONTENT_LEN || r.score < MIN_DOC_SCORE {
+                                continue;
+                            }
+                            if r.score < STRONG_DOC_SCORE {
+                                if query_terms.is_empty() {
+                                    continue;
+                                }
+                                let source_name = std::path::Path::new(&r.chunk.source_file)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                let haystack = format!(
+                                    "{} {} {} {}",
+                                    r.chunk.heading_path.join(" "),
+                                    r.chunk.title,
+                                    source_name,
+                                    content
+                                )
+                                .to_ascii_lowercase();
+                                let has_overlap = haystack
+                                    .split(|c: char| !c.is_alphanumeric())
+                                    .any(|w| {
+                                        query_terms.iter().any(|t| {
+                                            w == t.as_str()
+                                                || (t.len() >= 5 && w.contains(t.as_str()))
+                                        })
+                                    });
+                                if !has_overlap {
+                                    continue;
+                                }
+                            }
+
+                            let section = r.chunk.heading_path.join(" > ");
+                            let score = (r.score * 1000.0).round() / 1000.0;
+                            let candidate = serde_json::json!({
+                                "section": section,
+                                "source": r.chunk.source_file,
+                                "content": content,
+                                "score": score,
+                            });
+                            doc_chunks.push(candidate);
+                            let full_tokens = crate::domain::ai_context::estimate_tokens(
+                                &serde_json::json!({
+                                    "note": DESIGN_NOTE,
+                                    "chunks": &doc_chunks,
                                 })
-                                .collect();
+                                .to_string(),
+                            );
+                            if full_tokens <= remaining {
+                                design_tokens = full_tokens;
+                                continue;
+                            }
+                            doc_chunks.pop();
+
+                            let empty_chunk = serde_json::json!({
+                                "section": section,
+                                "source": r.chunk.source_file,
+                                "content": "",
+                                "score": score,
+                            });
+                            doc_chunks.push(empty_chunk);
+                            let overhead_tokens = crate::domain::ai_context::estimate_tokens(
+                                &serde_json::json!({
+                                    "note": DESIGN_NOTE,
+                                    "chunks": &doc_chunks,
+                                })
+                                .to_string(),
+                            );
+                            doc_chunks.pop();
+
+                            if overhead_tokens >= remaining {
+                                continue;
+                            }
+                            let avail_tokens = remaining - overhead_tokens;
+                            let mut byte_budget = avail_tokens.saturating_mul(4);
+                            let suffix = "...";
+                            let mut fitted: Option<(serde_json::Value, usize)> = None;
+                            while byte_budget > suffix.len() {
+                                let mut end = (byte_budget - suffix.len()).min(content.len());
+                                while end > 0 && !content.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                let prefix = &content[..end];
+                                let cut = match prefix.rfind(|c: char| c.is_whitespace()) {
+                                    Some(idx) if idx > end / 2 => &prefix[..idx],
+                                    _ => prefix,
+                                }
+                                .trim_end();
+                                if cut.len() < MIN_TRUNCATED_CONTENT_LEN {
+                                    break;
+                                }
+                                let truncated_content = format!("{cut}{suffix}");
+                                let trunc_chunk = serde_json::json!({
+                                    "section": section,
+                                    "source": r.chunk.source_file,
+                                    "content": truncated_content,
+                                    "score": score,
+                                });
+                                doc_chunks.push(trunc_chunk.clone());
+                                let cand_tokens = crate::domain::ai_context::estimate_tokens(
+                                    &serde_json::json!({
+                                        "note": DESIGN_NOTE,
+                                        "chunks": &doc_chunks,
+                                    })
+                                    .to_string(),
+                                );
+                                doc_chunks.pop();
+                                if cand_tokens <= remaining {
+                                    fitted = Some((trunc_chunk, cand_tokens));
+                                    break;
+                                }
+                                let overshoot = (cand_tokens - remaining).saturating_mul(4).max(4);
+                                byte_budget = byte_budget.saturating_sub(overshoot);
+                            }
+                            if let Some((trunc_chunk, cand_tokens)) = fitted {
+                                doc_chunks.push(trunc_chunk);
+                                design_tokens = cand_tokens;
+                                if design_tokens >= remaining {
+                                    break;
+                                }
+                            }
+                        }
+
+                        if !doc_chunks.is_empty() {
                             if let Some(obj) = json.as_object_mut() {
-                                obj.insert("design_context".to_string(), serde_json::json!({
-                                    "note": "Relevant sections from indexed project docs (via codegraph_index_markdown)",
-                                    "chunks": doc_chunks,
-                                }));
+                                obj.insert(
+                                    "design_context".to_string(),
+                                    serde_json::json!({
+                                        "note": DESIGN_NOTE,
+                                        "chunks": doc_chunks,
+                                    }),
+                                );
+                                let new_total = used_tokens + design_tokens;
+                                if let Some(meta) =
+                                    obj.get_mut("metadata").and_then(|v| v.as_object_mut())
+                                {
+                                    meta.insert(
+                                        "totalTokens".to_string(),
+                                        serde_json::json!(new_total),
+                                    );
+                                    if let Some(stats) =
+                                        meta.get_mut("graphStats").and_then(|v| v.as_object_mut())
+                                    {
+                                        stats.insert(
+                                            "outputTokens".to_string(),
+                                            serde_json::json!(new_total),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
