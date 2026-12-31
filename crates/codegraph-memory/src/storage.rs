@@ -319,11 +319,23 @@ impl MemoryStore {
         if let Some(mut entry) = self.memory_cache.get_mut(id) {
             entry.temporal.invalidate();
             let mem_key = format!("mem:{}", id);
+            let vec_key = format!("vec:{}", id);
             self.db
                 .put(mem_key.as_bytes(), serde_json::to_vec(&*entry)?)?;
+            drop(entry);
+
+            self.vector_cache.remove(id);
+            self.db.delete(vec_key.as_bytes())?;
             // Flush memtable to SST files and sync WAL for immediate visibility and durability
             self.db.flush()?;
             self.db.flush_wal(true)?;
+
+            // Rebuild HNSW without this point
+            let mut points = self.hnsw_points.write();
+            points.retain(|p| p.id != id);
+            let all_points = points.clone();
+            drop(points);
+            self.rebuild_hnsw_index(all_points)?;
         }
         Ok(())
     }
@@ -758,6 +770,64 @@ mod tests {
             assert_eq!(stats["currentMemories"], 0);
             assert_eq!(stats["invalidatedMemories"], 1);
         }
+    }
+
+    /// Test invalidate removes vector/HNSW entry and deletes vec:{id} while keeping mem:{id}
+    #[tokio::test]
+    async fn test_invalidate_removes_vector_and_keeps_record() {
+        let temp_dir = TempDir::new().unwrap();
+        let engine = Arc::new(VectorEngine::new(None).expect("create engine"));
+        let store = MemoryStore::new(temp_dir.path(), engine).expect("create store");
+
+        let memory1 = MemoryNode::builder()
+            .debug_context("First problem", "First solution")
+            .title("Invalidated Memory")
+            .content("First content")
+            .build()
+            .unwrap();
+        let memory2 = MemoryNode::builder()
+            .debug_context("Second problem", "Second solution")
+            .title("Current Memory")
+            .content("Second content")
+            .build()
+            .unwrap();
+
+        let id1 = store.put(memory1).await.expect("store memory 1");
+        let id2 = store.put(memory2).await.expect("store memory 2");
+        let query_vec = store
+            .vector_cache
+            .get(&id1)
+            .expect("memory 1 vector cached")
+            .clone();
+
+        store.invalidate(&id1, "superseded").expect("invalidate");
+
+        assert!(!store.vector_cache.contains_key(&id1));
+        assert!(store.vector_cache.contains_key(&id2));
+        assert!(!store.hnsw_points.read().iter().any(|p| p.id == id1));
+        assert!(store.hnsw_points.read().iter().any(|p| p.id == id2));
+
+        let search_ids: Vec<String> = store
+            .semantic_search(&query_vec, 10)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(!search_ids.contains(&id1));
+        assert!(search_ids.contains(&id2));
+
+        assert!(store
+            .db
+            .get(format!("vec:{}", id1).as_bytes())
+            .expect("read vec key")
+            .is_none());
+        let raw_mem = store
+            .db
+            .get(format!("mem:{}", id1).as_bytes())
+            .expect("read mem key")
+            .expect("mem record should remain intact");
+        let parsed: MemoryNode =
+            serde_json::from_slice(&raw_mem).expect("deserialize invalidated memory");
+        assert!(!parsed.temporal.is_current());
     }
 
     /// Debug test - check what's actually stored in DB
