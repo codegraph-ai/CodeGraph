@@ -5019,13 +5019,26 @@ impl McpServer {
                 let unresolved_count = typed_result.unresolved_imports.len();
                 let dead_imports: Vec<_> =
                     typed_result.dead_imports.into_iter().take(limit).collect();
+                let returned_count = dead_imports.len();
+                let has_more = dead_count > returned_count;
+                let truncated = has_more;
+                let unresolved_imports: Vec<_> = typed_result
+                    .unresolved_imports
+                    .into_iter()
+                    .take(limit)
+                    .collect();
+                let unresolved_has_more = unresolved_count > unresolved_imports.len();
 
                 Ok(serde_json::json!({
                     "dead_imports": dead_imports,
-                    "unresolved_imports": typed_result.unresolved_imports,
+                    "unresolved_imports": unresolved_imports,
                     "total_imports": total_imports,
                     "dead_count": dead_count,
+                    "returned_count": returned_count,
+                    "has_more": has_more,
+                    "truncated": truncated,
                     "unresolved_count": unresolved_count,
+                    "unresolved_has_more": unresolved_has_more,
                     "scanned_file": file_path,
                 }))
             }
