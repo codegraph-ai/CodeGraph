@@ -1213,239 +1213,6 @@ mod imp {
         }
     }
 
-    fn stale_prune_disabled() -> bool {
-        matches!(
-            std::env::var("CODEGRAPH_DISABLE_STALE_PRUNE")
-                .ok()
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("1" | "true" | "yes")
-        )
-    }
-
-    fn paths_equal_normalized(a: &std::path::Path, b: &std::path::Path) -> bool {
-        let an = normalize_workspace_path(a.to_path_buf())
-            .to_string_lossy()
-            .replace('\\', "/");
-        let bn = normalize_workspace_path(b.to_path_buf())
-            .to_string_lossy()
-            .replace('\\', "/");
-        #[cfg(windows)]
-        {
-            an.trim_end_matches('/').eq_ignore_ascii_case(bn.trim_end_matches('/'))
-        }
-        #[cfg(not(windows))]
-        {
-            an.trim_end_matches('/') == bn.trim_end_matches('/')
-        }
-    }
-
-    fn is_safe_slug(slug: &str) -> bool {
-        !slug.is_empty()
-            && !slug.contains('/')
-            && !slug.contains('\\')
-            && !slug.contains("..")
-    }
-
-    fn is_ignored_by_live_git_ancestor(ws: &std::path::Path) -> bool {
-        for ancestor in ws.ancestors().skip(1) {
-            let dot_git = ancestor.join(".git");
-            if !dot_git.is_dir() && !dot_git.is_file() {
-                continue;
-            }
-            let Ok(rel) = ws.strip_prefix(ancestor) else {
-                break;
-            };
-            let mut builder = globset::GlobSetBuilder::new();
-            let mut added = 0usize;
-            for ignore_name in [".gitignore", ".codegraphignore"] {
-                let ignore_path = ancestor.join(ignore_name);
-                let Ok(content) = std::fs::read_to_string(ignore_path) else {
-                    continue;
-                };
-                for raw in content.lines() {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
-                        continue;
-                    }
-                    for expanded in crate::indexer::normalize_exclude_pattern(trimmed) {
-                        if let Ok(g) = globset::Glob::new(&expanded) {
-                            builder.add(g);
-                            added += 1;
-                        }
-                    }
-                }
-            }
-            if added == 0 {
-                return false;
-            }
-            let Ok(set) = builder.build() else {
-                return false;
-            };
-            // Check the full missing worktree path and each missing/intermediate
-            // directory beneath the repo root (e.g. `.wt` or `.wt/feat`).
-            let mut cur = PathBuf::new();
-            for comp in rel.components() {
-                cur.push(comp);
-                let rel_norm = cur.to_string_lossy().replace('\\', "/");
-                if set.is_match(rel_norm.as_str()) {
-                    return true;
-                }
-                if let Some(name) = cur.file_name().and_then(|n| n.to_str()) {
-                    if set.is_match(name) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-        false
-    }
-
-    fn is_dead_worktree_slug(
-        slug: &str,
-        workspace: &str,
-        is_worktree: Option<bool>,
-        git_common_dir: Option<&str>,
-        active_seeds: &[PathBuf],
-    ) -> bool {
-        if !is_safe_slug(slug) || workspace.trim().is_empty() {
-            return false;
-        }
-        let ws = normalize_workspace_path(PathBuf::from(workspace.trim()));
-        if ws.exists() {
-            return false;
-        }
-        if active_seeds
-            .iter()
-            .any(|seed| paths_equal_normalized(seed, &ws))
-        {
-            return false;
-        }
-        // Guard against unmounted/offline drives or volumes.
-        let Some(root) = ws.ancestors().last() else {
-            return false;
-        };
-        if !root.exists() {
-            return false;
-        }
-        if crate::memory::is_ephemeral_slug(slug) {
-            return true;
-        }
-        // Exact metadata recorded at index time — works for ANY folder name.
-        if let Some(flag) = is_worktree {
-            if !flag {
-                return false;
-            }
-            return match git_common_dir.filter(|s| !s.trim().is_empty()) {
-                Some(common) => PathBuf::from(common).exists(),
-                None => true,
-            };
-        }
-        // Legacy fallback for pre-existing `_registry` entries without `is_worktree`.
-        if is_ignored_by_live_git_ancestor(&ws) {
-            return true;
-        }
-        ws.components().any(|c| {
-            let s = c.as_os_str().to_string_lossy();
-            s.eq_ignore_ascii_case("worktrees") || s.eq_ignore_ascii_case(".pane")
-        })
-    }
-
-    fn prune_dead_worktrees_in_db(
-        db_path: &std::path::Path,
-        projects_dir: Option<&std::path::Path>,
-        active_seeds: &[PathBuf],
-    ) -> (usize, usize) {
-        use codegraph::storage::BatchOperation;
-        use codegraph::StorageBackend;
-
-        let mut rocks = match crate::memory::open_shared_graph_db(db_path) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("Engine startup prune: failed to open {}: {}", db_path.display(), e);
-                return (0, 0);
-            }
-        };
-        let entries = match rocks.scan_prefix(b"_registry:") {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::warn!("Engine startup prune: failed to scan registry: {}", e);
-                return (0, 0);
-            }
-        };
-
-        let mut stale: Vec<(String, String)> = Vec::new();
-        for (key, value) in entries {
-            let slug = String::from_utf8_lossy(&key)
-                .strip_prefix("_registry:")
-                .unwrap_or("")
-                .to_string();
-            let parsed = serde_json::from_slice::<serde_json::Value>(&value).ok();
-            let ws = parsed
-                .as_ref()
-                .and_then(|v| v.get("workspace").and_then(|w| w.as_str()).map(String::from))
-                .unwrap_or_default();
-            let is_worktree = parsed
-                .as_ref()
-                .and_then(|v| v.get("is_worktree").and_then(|b| b.as_bool()));
-            let git_common_dir = parsed
-                .as_ref()
-                .and_then(|v| v.get("git_common_dir").and_then(|g| g.as_str()).map(String::from));
-            if is_dead_worktree_slug(
-                &slug,
-                &ws,
-                is_worktree,
-                git_common_dir.as_deref(),
-                active_seeds,
-            ) {
-                stale.push((slug, ws));
-            }
-        }
-
-        let mut pruned_slugs = 0usize;
-        let mut pruned_keys = 0usize;
-        for (slug, ws) in stale {
-            let prefix = format!("{slug}:");
-            let mut ops: Vec<BatchOperation> = match rocks.scan_prefix_keys(prefix.as_bytes()) {
-                Ok(keys) => keys
-                    .into_iter()
-                    .map(|key| BatchOperation::Delete { key })
-                    .collect(),
-                Err(e) => {
-                    tracing::warn!("Engine startup prune: scan failed for {slug}: {e}");
-                    continue;
-                }
-            };
-            ops.push(BatchOperation::Delete {
-                key: format!("_registry:{slug}").into_bytes(),
-            });
-            let op_count = ops.len();
-            if let Err(e) = rocks.write_batch(ops) {
-                tracing::warn!("Engine startup prune: delete failed for {slug}: {e}");
-                continue;
-            }
-            if let Some(dir) = projects_dir {
-                let slug_dir = dir.join(&slug);
-                if slug_dir.exists() {
-                    let _ = std::fs::remove_dir_all(&slug_dir);
-                }
-            }
-            tracing::info!("Engine startup prune: removed dead worktree {slug} ({ws}, {op_count} keys)");
-            pruned_slugs += 1;
-            pruned_keys += op_count;
-        }
-
-        if pruned_slugs > 0 {
-            let _ = rocks.flush();
-            tracing::info!(
-                "Engine startup prune: removed {pruned_slugs} dead worktree index(es) ({pruned_keys} keys)"
-            );
-        }
-        (pruned_slugs, pruned_keys)
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1691,6 +1458,325 @@ mod imp {
         }
 
         #[test]
+        fn prune_stale_dry_run_reports_without_deleting() {
+            use codegraph::{RocksDBBackend, StorageBackend};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let db_path = tmp.path().join("graph.db");
+            let projects_dir = tmp.path().join("projects");
+            std::fs::create_dir_all(&projects_dir).unwrap();
+
+            let live_ws = tmp.path().join("live-repo");
+            std::fs::create_dir_all(&live_ws).unwrap();
+            let dead_wt = tmp.path().join("worktrees").join("dead-wt");
+            let missing_repo = tmp.path().join("missing-repo");
+
+            {
+                let mut rocks = RocksDBBackend::open(&db_path).unwrap();
+                for (slug, ws, is_wt) in [
+                    ("live-1111", live_ws.as_path(), false),
+                    ("dead-wt-2222", dead_wt.as_path(), true),
+                    ("missing-3333", missing_repo.as_path(), false),
+                ] {
+                    let reg = serde_json::json!({
+                        "workspace": ws.to_string_lossy(),
+                        "is_worktree": is_wt,
+                    });
+                    rocks
+                        .put(format!("_registry:{slug}").as_bytes(), reg.to_string().as_bytes())
+                        .unwrap();
+                    rocks
+                        .put(format!("{slug}:node:1").as_bytes(), b"v")
+                        .unwrap();
+                    rocks
+                        .put(format!("{slug}:node:2").as_bytes(), b"v")
+                        .unwrap();
+                    std::fs::create_dir_all(projects_dir.join(slug)).unwrap();
+                }
+                rocks.flush().unwrap();
+            }
+
+            let report = prune_stale_indexes_in_db(
+                &db_path,
+                Some(&projects_dir),
+                &PruneOptions {
+                    dry_run: true,
+                    include_missing_repos: false,
+                    include_with_memory: false,
+                    active_seeds: vec![],
+                    slug_filter: None,
+                },
+            );
+            assert!(report.dry_run);
+            assert_eq!(report.pruned_slugs, 0);
+            assert_eq!(report.pruned_keys, 0);
+            assert_eq!(report.kept_count, 2);
+            assert!(report.errors.is_empty());
+
+            let by_slug: HashMap<&str, &PruneEntry> = report
+                .entries
+                .iter()
+                .map(|e| (e.slug.as_str(), e))
+                .collect();
+            let wt = by_slug["dead-wt-2222"];
+            assert_eq!(wt.action, "would_prune");
+            assert!(!wt.exists);
+            assert_eq!(wt.is_worktree, Some(true));
+            assert!(wt.has_registry);
+            assert!(!wt.has_memory);
+            assert_eq!(wt.key_count, 3);
+            assert_eq!(by_slug["live-1111"].action, "keep");
+            assert_eq!(by_slug["missing-3333"].action, "keep");
+
+            // Verify zero mutations in RocksDB or on disk.
+            let rocks = RocksDBBackend::open(&db_path).unwrap();
+            assert!(rocks.get(b"_registry:dead-wt-2222").unwrap().is_some());
+            assert!(rocks.get(b"dead-wt-2222:node:1").unwrap().is_some());
+            assert!(projects_dir.join("dead-wt-2222").exists());
+        }
+
+        #[test]
+        fn prune_stale_protects_non_empty_memory_unless_requested() {
+            use codegraph::{RocksDBBackend, StorageBackend};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let db_path = tmp.path().join("graph.db");
+            let projects_dir = tmp.path().join("projects");
+            let dead_wt = tmp.path().join("worktrees").join("dead-with-mem");
+            let mem_dir = projects_dir.join("dead-mem-1111").join("memory");
+            std::fs::create_dir_all(&mem_dir).unwrap();
+            std::fs::write(mem_dir.join("notes.json"), "{}").unwrap();
+
+            {
+                let mut rocks = RocksDBBackend::open(&db_path).unwrap();
+                let reg = serde_json::json!({
+                    "workspace": dead_wt.to_string_lossy(),
+                    "is_worktree": true,
+                });
+                rocks
+                    .put(b"_registry:dead-mem-1111", reg.to_string().as_bytes())
+                    .unwrap();
+                rocks.put(b"dead-mem-1111:node:1", b"v").unwrap();
+                rocks.flush().unwrap();
+            }
+
+            let kept = prune_stale_indexes_in_db(
+                &db_path,
+                Some(&projects_dir),
+                &PruneOptions {
+                    dry_run: false,
+                    include_missing_repos: false,
+                    include_with_memory: false,
+                    active_seeds: vec![],
+                    slug_filter: None,
+                },
+            );
+            assert_eq!(kept.pruned_slugs, 0);
+            assert_eq!(kept.kept_count, 1);
+            assert!(kept.entries[0].has_memory);
+            assert_eq!(kept.entries[0].action, "keep");
+            assert!(projects_dir.join("dead-mem-1111").exists());
+
+            let pruned = prune_stale_indexes_in_db(
+                &db_path,
+                Some(&projects_dir),
+                &PruneOptions {
+                    dry_run: false,
+                    include_missing_repos: false,
+                    include_with_memory: true,
+                    active_seeds: vec![],
+                    slug_filter: None,
+                },
+            );
+            assert_eq!(pruned.pruned_slugs, 1);
+            assert_eq!(pruned.pruned_keys, 2);
+            assert!(pruned.errors.is_empty());
+            assert!(!projects_dir.join("dead-mem-1111").exists());
+            let rocks = RocksDBBackend::open(&db_path).unwrap();
+            assert!(rocks.get(b"_registry:dead-mem-1111").unwrap().is_none());
+        }
+
+        #[test]
+        fn prune_stale_include_missing_repos_respects_live_and_active_seeds() {
+            use codegraph::{RocksDBBackend, StorageBackend};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let db_path = tmp.path().join("graph.db");
+            let projects_dir = tmp.path().join("projects");
+            std::fs::create_dir_all(&projects_dir).unwrap();
+
+            let live_ws = tmp.path().join("live-repo");
+            std::fs::create_dir_all(&live_ws).unwrap();
+            let missing_repo = tmp.path().join("moved-repo");
+            let active_missing = tmp.path().join("active-missing-repo");
+
+            {
+                let mut rocks = RocksDBBackend::open(&db_path).unwrap();
+                for (slug, ws) in [
+                    ("live-1111", live_ws.as_path()),
+                    ("missing-2222", missing_repo.as_path()),
+                    ("active-3333", active_missing.as_path()),
+                ] {
+                    let reg = serde_json::json!({
+                        "workspace": ws.to_string_lossy(),
+                        "is_worktree": false,
+                    });
+                    rocks
+                        .put(format!("_registry:{slug}").as_bytes(), reg.to_string().as_bytes())
+                        .unwrap();
+                    rocks
+                        .put(format!("{slug}:node:1").as_bytes(), b"v")
+                        .unwrap();
+                    std::fs::create_dir_all(projects_dir.join(slug)).unwrap();
+                }
+                rocks.flush().unwrap();
+            }
+
+            let report = prune_stale_indexes_in_db(
+                &db_path,
+                Some(&projects_dir),
+                &PruneOptions {
+                    dry_run: false,
+                    include_missing_repos: true,
+                    include_with_memory: false,
+                    active_seeds: vec![active_missing.clone()],
+                    slug_filter: None,
+                },
+            );
+            assert_eq!(report.pruned_slugs, 1);
+            assert_eq!(report.pruned_keys, 2);
+            assert_eq!(report.kept_count, 2);
+            assert!(report.errors.is_empty());
+
+            let rocks = RocksDBBackend::open(&db_path).unwrap();
+            assert!(rocks.get(b"_registry:live-1111").unwrap().is_some());
+            assert!(rocks.get(b"_registry:active-3333").unwrap().is_some());
+            assert!(rocks.get(b"_registry:missing-2222").unwrap().is_none());
+            assert!(!projects_dir.join("missing-2222").exists());
+        }
+
+        #[test]
+        fn prune_stale_slug_filter_orphans_and_unsafe_slugs() {
+            use codegraph::{RocksDBBackend, StorageBackend};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let db_path = tmp.path().join("graph.db");
+            let projects_dir = tmp.path().join("projects");
+            std::fs::create_dir_all(&projects_dir).unwrap();
+
+            let wt_a = tmp.path().join("worktrees").join("wt-a");
+            let wt_b = tmp.path().join("worktrees").join("wt-b");
+            let orphan_ws = tmp.path().join("orphan-repo");
+            let orphan_dir = projects_dir.join("orphan-9999");
+            std::fs::create_dir_all(&orphan_dir).unwrap();
+            let mut state = serde_json::Map::new();
+            state.insert(
+                orphan_ws.join("src").join("lib.rs").to_string_lossy().into_owned(),
+                serde_json::json!(123u64),
+            );
+            state.insert(
+                orphan_ws.join("src").join("main.rs").to_string_lossy().into_owned(),
+                serde_json::json!(456u64),
+            );
+            std::fs::write(
+                orphan_dir.join("index_state.json"),
+                serde_json::Value::Object(state).to_string(),
+            )
+            .unwrap();
+
+            {
+                let mut rocks = RocksDBBackend::open(&db_path).unwrap();
+                for (slug, ws) in [("wt-a-1111", wt_a.as_path()), ("wt-b-2222", wt_b.as_path())] {
+                    let reg = serde_json::json!({
+                        "workspace": ws.to_string_lossy(),
+                        "is_worktree": true,
+                    });
+                    rocks
+                        .put(format!("_registry:{slug}").as_bytes(), reg.to_string().as_bytes())
+                        .unwrap();
+                    rocks
+                        .put(format!("{slug}:node:1").as_bytes(), b"v")
+                        .unwrap();
+                    std::fs::create_dir_all(projects_dir.join(slug)).unwrap();
+                }
+                rocks.flush().unwrap();
+            }
+
+            // Orphaned dir without explicit slug confirmation is kept in dry-run and real run.
+            let unconfirmed = prune_stale_indexes_in_db(
+                &db_path,
+                Some(&projects_dir),
+                &PruneOptions {
+                    dry_run: false,
+                    include_missing_repos: true,
+                    include_with_memory: false,
+                    active_seeds: vec![],
+                    slug_filter: None,
+                },
+            );
+            assert!(orphan_dir.exists());
+            let orphan_entry = unconfirmed
+                .entries
+                .iter()
+                .find(|e| e.slug == "orphan-9999")
+                .expect("orphan reported");
+            assert!(!orphan_entry.has_registry);
+            assert_eq!(orphan_entry.action, "keep");
+            assert!(orphan_entry.workspace.is_some());
+            // Both dead worktrees were pruned when no filter was passed.
+            assert_eq!(unconfirmed.pruned_slugs, 2);
+
+            // Re-seed one dead worktree and verify slug_filter + unsafe slug rejection + orphan confirmation.
+            {
+                let mut rocks = RocksDBBackend::open(&db_path).unwrap();
+                let reg = serde_json::json!({
+                    "workspace": wt_a.to_string_lossy(),
+                    "is_worktree": true,
+                });
+                rocks.put(b"_registry:wt-a-1111", reg.to_string().as_bytes()).unwrap();
+                rocks.put(b"wt-a-1111:node:1", b"v").unwrap();
+                let reg_b = serde_json::json!({
+                    "workspace": wt_b.to_string_lossy(),
+                    "is_worktree": true,
+                });
+                rocks.put(b"_registry:wt-b-2222", reg_b.to_string().as_bytes()).unwrap();
+                rocks.put(b"wt-b-2222:node:1", b"v").unwrap();
+                rocks.flush().unwrap();
+            }
+            std::fs::create_dir_all(projects_dir.join("wt-a-1111")).unwrap();
+            std::fs::create_dir_all(projects_dir.join("wt-b-2222")).unwrap();
+
+            let filtered = prune_stale_indexes_in_db(
+                &db_path,
+                Some(&projects_dir),
+                &PruneOptions {
+                    dry_run: false,
+                    include_missing_repos: false,
+                    include_with_memory: false,
+                    active_seeds: vec![],
+                    slug_filter: Some(vec![
+                        "wt-a-1111".to_string(),
+                        "orphan-9999".to_string(),
+                        "../escape".to_string(),
+                    ]),
+                },
+            );
+            assert_eq!(filtered.pruned_slugs, 2);
+            assert_eq!(filtered.kept_count, 1);
+            assert!(filtered.errors.is_empty());
+            assert!(!orphan_dir.exists());
+            assert!(!projects_dir.join("wt-a-1111").exists());
+            assert!(projects_dir.join("wt-b-2222").exists());
+            let bad = filtered
+                .entries
+                .iter()
+                .find(|e| e.slug == "../escape")
+                .expect("unsafe slug reported");
+            assert_eq!(bad.action, "keep");
+            assert_eq!(bad.reason, "unsafe slug");
+        }
+
+        #[test]
         fn jsonrpc_id_matching_works_for_reconnect_replay() {
             let (m, id) = jsonrpc_method_and_id(
                 r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}}"#,
@@ -1703,8 +1789,730 @@ mod imp {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PruneOptions {
+    pub dry_run: bool,
+    pub include_missing_repos: bool,
+    pub include_with_memory: bool,
+    pub active_seeds: Vec<PathBuf>,
+    pub slug_filter: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PruneEntry {
+    pub slug: String,
+    pub workspace: Option<String>,
+    pub exists: bool,
+    pub is_worktree: Option<bool>,
+    pub has_registry: bool,
+    pub has_memory: bool,
+    pub key_count: usize,
+    pub action: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PruneReport {
+    pub dry_run: bool,
+    pub entries: Vec<PruneEntry>,
+    pub pruned_slugs: usize,
+    pub pruned_keys: usize,
+    pub kept_count: usize,
+    pub errors: Vec<String>,
+}
+
+fn stale_prune_disabled() -> bool {
+    matches!(
+        std::env::var("CODEGRAPH_DISABLE_STALE_PRUNE")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+pub(crate) fn paths_equal_normalized(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let an = normalize_workspace_path(a.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    let bn = normalize_workspace_path(b.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    #[cfg(windows)]
+    {
+        an.trim_end_matches('/')
+            .eq_ignore_ascii_case(bn.trim_end_matches('/'))
+    }
+    #[cfg(not(windows))]
+    {
+        an.trim_end_matches('/') == bn.trim_end_matches('/')
+    }
+}
+
+pub(crate) fn is_safe_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug != "."
+        && !slug.contains('/')
+        && !slug.contains('\\')
+        && !slug.contains("..")
+        && !slug.contains('\0')
+}
+
+pub(crate) fn is_ignored_by_live_git_ancestor(ws: &std::path::Path) -> bool {
+    for ancestor in ws.ancestors().skip(1) {
+        let dot_git = ancestor.join(".git");
+        if !dot_git.is_dir() && !dot_git.is_file() {
+            continue;
+        }
+        let Ok(rel) = ws.strip_prefix(ancestor) else {
+            break;
+        };
+        let mut builder = globset::GlobSetBuilder::new();
+        let mut added = 0usize;
+        for ignore_name in [".gitignore", ".codegraphignore"] {
+            let ignore_path = ancestor.join(ignore_name);
+            let Ok(content) = std::fs::read_to_string(ignore_path) else {
+                continue;
+            };
+            for raw in content.lines() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+                    continue;
+                }
+                for expanded in crate::indexer::normalize_exclude_pattern(trimmed) {
+                    if let Ok(g) = globset::Glob::new(&expanded) {
+                        builder.add(g);
+                        added += 1;
+                    }
+                }
+            }
+        }
+        if added == 0 {
+            return false;
+        }
+        let Ok(set) = builder.build() else {
+            return false;
+        };
+        // Check the full missing worktree path and each missing/intermediate
+        // directory beneath the repo root (e.g. `.wt` or `.wt/feat`).
+        let mut cur = PathBuf::new();
+        for comp in rel.components() {
+            cur.push(comp);
+            let rel_norm = cur.to_string_lossy().replace('\\', "/");
+            if set.is_match(rel_norm.as_str()) {
+                return true;
+            }
+            if let Some(name) = cur.file_name().and_then(|n| n.to_str()) {
+                if set.is_match(name) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    false
+}
+
+pub(crate) fn is_dead_worktree_slug(
+    slug: &str,
+    workspace: &str,
+    is_worktree: Option<bool>,
+    git_common_dir: Option<&str>,
+    active_seeds: &[PathBuf],
+) -> bool {
+    if !is_safe_slug(slug) || workspace.trim().is_empty() {
+        return false;
+    }
+    let ws = normalize_workspace_path(PathBuf::from(workspace.trim()));
+    if ws.exists() {
+        return false;
+    }
+    if active_seeds
+        .iter()
+        .any(|seed| paths_equal_normalized(seed, &ws))
+    {
+        return false;
+    }
+    // Guard against unmounted/offline drives or volumes.
+    let Some(root) = ws.ancestors().last() else {
+        return false;
+    };
+    if !root.exists() {
+        return false;
+    }
+    if crate::memory::is_ephemeral_slug(slug) {
+        return true;
+    }
+    // Exact metadata recorded at index time — works for ANY folder name.
+    if let Some(flag) = is_worktree {
+        if !flag {
+            return false;
+        }
+        return match git_common_dir.filter(|s| !s.trim().is_empty()) {
+            Some(common) => PathBuf::from(common).exists(),
+            None => true,
+        };
+    }
+    // Legacy fallback for pre-existing `_registry` entries without `is_worktree`.
+    if is_ignored_by_live_git_ancestor(&ws) {
+        return true;
+    }
+    ws.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s.eq_ignore_ascii_case("worktrees") || s.eq_ignore_ascii_case(".pane")
+    })
+}
+
+fn has_non_empty_memory_dir(projects_dir: Option<&std::path::Path>, slug: &str) -> bool {
+    let Some(dir) = projects_dir else {
+        return false;
+    };
+    if !is_safe_slug(slug) {
+        return false;
+    }
+    let mem_dir = dir.join(slug).join("memory");
+    match std::fs::read_dir(mem_dir) {
+        Ok(mut it) => it.next().is_some(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn infer_workspace_from_index_state(slug_dir: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(slug_dir.join("index_state.json")).ok()?;
+    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).ok()?;
+    let mut parents = map
+        .keys()
+        .filter_map(|k| std::path::Path::new(k).parent().map(PathBuf::from));
+    let first = parents.next()?;
+    let mut common: Vec<std::path::Component<'_>> = first.components().collect();
+    for parent in parents {
+        let next: Vec<std::path::Component<'_>> = parent.components().collect();
+        let shared = common
+            .iter()
+            .zip(next.iter())
+            .take_while(|(a, b)| a.as_os_str() == b.as_os_str())
+            .count();
+        common.truncate(shared);
+        if common.is_empty() {
+            return None;
+        }
+    }
+    if !common
+        .iter()
+        .any(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in common {
+        out.push(comp);
+    }
+    Some(out.to_string_lossy().into_owned())
+}
+
+struct PruneCandidate {
+    workspace: Option<String>,
+    is_worktree: Option<bool>,
+    git_common_dir: Option<String>,
+    has_registry: bool,
+    key_count: usize,
+    scan_failed: bool,
+}
+
+fn classify_prune_candidate(
+    slug: &str,
+    cand: &PruneCandidate,
+    projects_dir: Option<&std::path::Path>,
+    opts: &PruneOptions,
+    explicit_slug: bool,
+) -> (bool, String, bool, bool) {
+    let ws_trimmed = cand
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ws_path = ws_trimmed.map(|s| normalize_workspace_path(PathBuf::from(s)));
+    let exists = ws_path.as_ref().map(|p| p.exists()).unwrap_or(false);
+    let has_memory = has_non_empty_memory_dir(projects_dir, slug);
+
+    if !is_safe_slug(slug) {
+        return (false, "unsafe slug".to_string(), exists, has_memory);
+    }
+    if cand.scan_failed {
+        return (false, "failed to scan project keys".to_string(), exists, has_memory);
+    }
+    let is_active = opts.active_seeds.iter().any(|seed| {
+        if crate::memory::project_slug(seed) == slug {
+            return true;
+        }
+        ws_path
+            .as_ref()
+            .map(|ws| paths_equal_normalized(seed, ws))
+            .unwrap_or(false)
+    });
+    if is_active {
+        return (false, "active workspace".to_string(), exists, has_memory);
+    }
+    if exists {
+        return (false, "workspace exists".to_string(), exists, has_memory);
+    }
+    if let Some(ref ws) = ws_path {
+        let Some(root) = ws.ancestors().last() else {
+            return (false, "missing workspace root".to_string(), exists, has_memory);
+        };
+        if !root.exists() {
+            return (false, "unmounted or offline drive root".to_string(), exists, has_memory);
+        }
+    }
+    if has_memory && !opts.include_with_memory {
+        return (
+            false,
+            "has non-empty memory/ (pass includeWithMemory=true to prune)".to_string(),
+            exists,
+            has_memory,
+        );
+    }
+    if !cand.has_registry {
+        if explicit_slug {
+            return (
+                true,
+                "orphaned project directory confirmed by slug filter".to_string(),
+                exists,
+                has_memory,
+            );
+        }
+        return (
+            false,
+            "orphaned project directory without _registry entry (confirm with slug filter)"
+                .to_string(),
+            exists,
+            has_memory,
+        );
+    }
+    let Some(ws_str) = ws_trimmed else {
+        if opts.include_missing_repos && explicit_slug {
+            return (
+                true,
+                "missing workspace metadata confirmed by slug filter".to_string(),
+                exists,
+                has_memory,
+            );
+        }
+        return (
+            false,
+            "registry entry has no workspace path".to_string(),
+            exists,
+            has_memory,
+        );
+    };
+    if is_dead_worktree_slug(
+        slug,
+        ws_str,
+        cand.is_worktree,
+        cand.git_common_dir.as_deref(),
+        &opts.active_seeds,
+    ) {
+        let reason = if crate::memory::is_ephemeral_slug(slug) {
+            "ephemeral workspace slug"
+        } else {
+            "dead linked worktree"
+        };
+        return (true, reason.to_string(), exists, has_memory);
+    }
+    if opts.include_missing_repos {
+        return (
+            true,
+            "missing repository (includeMissing=true)".to_string(),
+            exists,
+            has_memory,
+        );
+    }
+    (
+        false,
+        "missing non-worktree repository (pass includeMissing=true to prune)".to_string(),
+        exists,
+        has_memory,
+    )
+}
+
+/// Inspect and optionally prune stale project indexes from the shared RocksDB
+/// and `projects/<slug>/` directory according to `opts`.
+pub fn prune_stale_indexes_in_db(
+    db_path: &std::path::Path,
+    projects_dir: Option<&std::path::Path>,
+    opts: &PruneOptions,
+) -> PruneReport {
+    use codegraph::storage::BatchOperation;
+    use codegraph::StorageBackend;
+    use std::collections::{BTreeMap, HashSet};
+
+    let mut report = PruneReport {
+        dry_run: opts.dry_run,
+        ..Default::default()
+    };
+    let filter_set: Option<HashSet<&str>> = opts
+        .slug_filter
+        .as_ref()
+        .map(|list| list.iter().map(|s| s.trim()).collect());
+
+    let mut rocks = if db_path.exists() {
+        match crate::memory::open_shared_graph_db(db_path) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let msg = format!("Failed to open {}: {e}", db_path.display());
+                tracing::warn!("Stale index prune: {msg}");
+                report.errors.push(msg);
+                return report;
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut candidates: BTreeMap<String, PruneCandidate> = BTreeMap::new();
+    if let Some(ref rocks) = rocks {
+        let reg_entries = match rocks.scan_prefix(b"_registry:") {
+            Ok(e) => e,
+            Err(e) => {
+                let msg = format!("Failed to scan _registry: prefix: {e}");
+                tracing::warn!("Stale index prune: {msg}");
+                report.errors.push(msg);
+                return report;
+            }
+        };
+        for (key, value) in reg_entries {
+            let slug = String::from_utf8_lossy(&key)
+                .strip_prefix("_registry:")
+                .unwrap_or("")
+                .to_string();
+            let workspace =
+                crate::domain::impact::extract_workspace_from_registry_value(&value);
+            let git_common_dir =
+                crate::domain::impact::extract_git_common_dir_from_registry_value(&value);
+            let is_worktree = serde_json::from_slice::<serde_json::Value>(&value)
+                .ok()
+                .and_then(|v| v.get("is_worktree").and_then(|b| b.as_bool()));
+            let (key_count, scan_failed) = if is_safe_slug(&slug) {
+                match rocks.scan_prefix_keys(format!("{slug}:").as_bytes()) {
+                    Ok(keys) => (keys.len() + 1, false),
+                    Err(e) => {
+                        let msg = format!("Failed to scan keys for {slug}: {e}");
+                        tracing::warn!("Stale index prune: {msg}");
+                        report.errors.push(msg);
+                        (1, true)
+                    }
+                }
+            } else {
+                (1, false)
+            };
+            candidates.insert(
+                slug,
+                PruneCandidate {
+                    workspace,
+                    is_worktree,
+                    git_common_dir,
+                    has_registry: true,
+                    key_count,
+                    scan_failed,
+                },
+            );
+        }
+    }
+
+    if let Some(dir) = projects_dir {
+        if dir.exists() {
+            match std::fs::read_dir(dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = match entry {
+                            Ok(e) => e,
+                            Err(e) => {
+                                report.errors.push(format!(
+                                    "Failed to read entry in {}: {e}",
+                                    dir.display()
+                                ));
+                                continue;
+                            }
+                        };
+                        let is_dir = entry
+                            .file_type()
+                            .map(|t| t.is_dir())
+                            .unwrap_or(false);
+                        if !is_dir {
+                            continue;
+                        }
+                        let slug = entry.file_name().to_string_lossy().into_owned();
+                        if candidates.contains_key(&slug) {
+                            continue;
+                        }
+                        let workspace = if is_safe_slug(&slug) {
+                            infer_workspace_from_index_state(&entry.path())
+                        } else {
+                            None
+                        };
+                        let (key_count, scan_failed) = match (&rocks, is_safe_slug(&slug)) {
+                            (Some(r), true) => {
+                                match r.scan_prefix_keys(format!("{slug}:").as_bytes()) {
+                                    Ok(keys) => (keys.len(), false),
+                                    Err(e) => {
+                                        let msg = format!("Failed to scan keys for {slug}: {e}");
+                                        tracing::warn!("Stale index prune: {msg}");
+                                        report.errors.push(msg);
+                                        (0, true)
+                                    }
+                                }
+                            }
+                            _ => (0, false),
+                        };
+                        candidates.insert(
+                            slug,
+                            PruneCandidate {
+                                workspace,
+                                is_worktree: None,
+                                git_common_dir: None,
+                                has_registry: false,
+                                key_count,
+                                scan_failed,
+                            },
+                        );
+                    }
+                }
+                Err(e) => {
+                    report.errors.push(format!(
+                        "Failed to read projects directory {}: {e}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    // Report explicitly requested unsafe slugs that were not found on disk/DB.
+    if let Some(ref set) = filter_set {
+        let mut extra_unsafe: Vec<&str> = set
+            .iter()
+            .copied()
+            .filter(|s| !is_safe_slug(s) && !candidates.contains_key(*s))
+            .collect();
+        extra_unsafe.sort_unstable();
+        for slug in extra_unsafe {
+            report.kept_count += 1;
+            report.entries.push(PruneEntry {
+                slug: slug.to_string(),
+                workspace: None,
+                exists: false,
+                is_worktree: None,
+                has_registry: false,
+                has_memory: false,
+                key_count: 0,
+                action: "keep".to_string(),
+                reason: "unsafe slug".to_string(),
+            });
+        }
+    }
+
+    let mut db_mutated = false;
+    for (slug, cand) in candidates {
+        let explicit_slug = filter_set
+            .as_ref()
+            .map(|set| set.contains(slug.as_str()))
+            .unwrap_or(false);
+        if filter_set.is_some() && !explicit_slug {
+            continue;
+        }
+
+        let (should_prune, reason, exists, has_memory) =
+            classify_prune_candidate(&slug, &cand, projects_dir, opts, explicit_slug);
+
+        if !should_prune {
+            report.kept_count += 1;
+            report.entries.push(PruneEntry {
+                slug,
+                workspace: cand.workspace,
+                exists,
+                is_worktree: cand.is_worktree,
+                has_registry: cand.has_registry,
+                has_memory,
+                key_count: cand.key_count,
+                action: "keep".to_string(),
+                reason,
+            });
+            continue;
+        }
+
+        if opts.dry_run {
+            report.entries.push(PruneEntry {
+                slug,
+                workspace: cand.workspace,
+                exists,
+                is_worktree: cand.is_worktree,
+                has_registry: cand.has_registry,
+                has_memory,
+                key_count: cand.key_count,
+                action: "would_prune".to_string(),
+                reason,
+            });
+            continue;
+        }
+
+        let mut deleted_keys = 0usize;
+        if let Some(ref mut rocks) = rocks {
+            let mut ops: Vec<BatchOperation> =
+                match rocks.scan_prefix_keys(format!("{slug}:").as_bytes()) {
+                    Ok(keys) => keys
+                        .into_iter()
+                        .map(|key| BatchOperation::Delete { key })
+                        .collect(),
+                    Err(e) => {
+                        let msg = format!("Scan failed for {slug}: {e}");
+                        tracing::warn!("Stale index prune: {msg}");
+                        report.errors.push(msg);
+                        report.entries.push(PruneEntry {
+                            slug,
+                            workspace: cand.workspace,
+                            exists,
+                            is_worktree: cand.is_worktree,
+                            has_registry: cand.has_registry,
+                            has_memory,
+                            key_count: cand.key_count,
+                            action: "error".to_string(),
+                            reason: format!("scan failed: {e}"),
+                        });
+                        continue;
+                    }
+                };
+            if cand.has_registry {
+                ops.push(BatchOperation::Delete {
+                    key: format!("_registry:{slug}").into_bytes(),
+                });
+            }
+            if !ops.is_empty() {
+                let op_count = ops.len();
+                if let Err(e) = rocks.write_batch(ops) {
+                    let msg = format!("Delete failed for {slug}: {e}");
+                    tracing::warn!("Stale index prune: {msg}");
+                    report.errors.push(msg);
+                    report.entries.push(PruneEntry {
+                        slug,
+                        workspace: cand.workspace,
+                        exists,
+                        is_worktree: cand.is_worktree,
+                        has_registry: cand.has_registry,
+                        has_memory,
+                        key_count: cand.key_count,
+                        action: "error".to_string(),
+                        reason: format!("delete failed: {e}"),
+                    });
+                    continue;
+                }
+                deleted_keys = op_count;
+                db_mutated = true;
+            }
+        }
+
+        let mut dir_err = None;
+        if let Some(dir) = projects_dir {
+            let slug_dir = dir.join(&slug);
+            if slug_dir.exists() {
+                if let Err(e) = std::fs::remove_dir_all(&slug_dir) {
+                    let msg = format!("Failed to remove {}: {e}", slug_dir.display());
+                    tracing::warn!("Stale index prune: {msg}");
+                    report.errors.push(msg.clone());
+                    dir_err = Some(msg);
+                }
+            }
+        }
+
+        let action = if dir_err.is_some() && deleted_keys == 0 {
+            "error"
+        } else {
+            report.pruned_slugs += 1;
+            report.pruned_keys += deleted_keys;
+            "prune"
+        };
+        let entry_reason = match dir_err {
+            Some(ref err) if action == "error" => err.clone(),
+            Some(ref err) => format!("{reason} (directory cleanup failed: {err})"),
+            None => reason,
+        };
+        tracing::info!(
+            "Stale index prune: {action} {slug} ({}, {deleted_keys} keys)",
+            cand.workspace.as_deref().unwrap_or("<no workspace>")
+        );
+        report.entries.push(PruneEntry {
+            slug,
+            workspace: cand.workspace,
+            exists,
+            is_worktree: cand.is_worktree,
+            has_registry: cand.has_registry,
+            has_memory,
+            key_count: deleted_keys.max(cand.key_count),
+            action: action.to_string(),
+            reason: entry_reason,
+        });
+    }
+
+    if db_mutated {
+        if let Some(ref mut rocks) = rocks {
+            if let Err(e) = rocks.flush() {
+                let msg = format!("Failed to flush shared graph.db: {e}");
+                tracing::warn!("Stale index prune: {msg}");
+                report.errors.push(msg);
+            }
+        }
+        tracing::info!(
+            "Stale index prune: removed {} index(es) ({} keys)",
+            report.pruned_slugs,
+            report.pruned_keys
+        );
+    }
+
+    report
+}
+
+/// Inspect and optionally prune stale project indexes in the default shared
+/// `~/.codegraph/` graph DB and `projects/` directory.
+pub fn prune_stale_indexes(opts: &PruneOptions) -> PruneReport {
+    let db_path = match crate::memory::shared_graph_db_path() {
+        Ok(p) => p,
+        Err(e) => {
+            return PruneReport {
+                dry_run: opts.dry_run,
+                errors: vec![format!("Failed to resolve graph.db path: {e}")],
+                ..Default::default()
+            };
+        }
+    };
+    let projects_dir = crate::memory::codegraph_home_dir()
+        .ok()
+        .map(|d| d.join("projects"));
+    prune_stale_indexes_in_db(&db_path, projects_dir.as_deref(), opts)
+}
+
+pub(crate) fn prune_dead_worktrees_in_db(
+    db_path: &std::path::Path,
+    projects_dir: Option<&std::path::Path>,
+    active_seeds: &[PathBuf],
+) -> (usize, usize) {
+    let report = prune_stale_indexes_in_db(
+        db_path,
+        projects_dir,
+        &PruneOptions {
+            dry_run: false,
+            include_missing_repos: false,
+            include_with_memory: false,
+            active_seeds: active_seeds.to_vec(),
+            slug_filter: None,
+        },
+    );
+    (report.pruned_slugs, report.pruned_keys)
+}
+
 #[cfg(any(unix, windows))]
-pub(crate) use imp::{new_engine_for_http, Engine};
+pub(crate) use imp::Engine;
+#[cfg(all(test, any(unix, windows)))]
+pub(crate) use imp::new_engine_for_http;
 #[cfg(any(unix, windows))]
 pub use imp::{connect, serve, serve_http};
 

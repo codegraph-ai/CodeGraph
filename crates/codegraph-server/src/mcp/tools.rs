@@ -9,7 +9,7 @@
 use super::protocol::{PropertySchema, Tool, ToolInputSchema};
 use std::collections::HashMap;
 
-/// Scoped tool surface selector. The full 42-tool MCP surface is large
+/// Scoped tool surface selector. The full 43-tool MCP surface is large
 /// enough that agents pay non-trivial prompt-context cost listing them;
 /// a profile lets the user expose only the subset relevant to their
 /// session (memory-heavy notetaking, structural refactoring, etc.).
@@ -140,10 +140,11 @@ pub fn get_all_tools() -> Vec<Tool> {
         find_dead_imports_tool(),
         // Ops Struct Tools (1)
         find_implementors_tool(),
-        // Admin Tools (3)
+        // Admin Tools (4)
         reindex_workspace_tool(),
         index_files_tool(),
         index_directory_tool(),
+        prune_stale_indexes_tool(),
         // PR / Change Analysis (1)
         pr_context_tool(),
         // Docs Tools (7)
@@ -1223,6 +1224,51 @@ fn index_directory_tool() -> Tool {
     }
 }
 
+fn prune_stale_indexes_tool() -> Tool {
+    let mut properties = HashMap::new();
+    properties.insert(
+        "dryRun".to_string(),
+        boolean_prop(
+            "Inspect and report candidates without deleting any RocksDB keys or directories (default: true).",
+            true,
+        ),
+    );
+    properties.insert(
+        "includeMissing".to_string(),
+        boolean_prop(
+            "Include missing non-worktree repositories (default: false). Active workspaces, unmounted drives, and non-empty memory/ remain protected.",
+            false,
+        ),
+    );
+    properties.insert(
+        "includeWithMemory".to_string(),
+        boolean_prop(
+            "Allow pruning entries whose projects/<slug>/memory/ directory is non-empty (default: false).",
+            false,
+        ),
+    );
+    properties.insert(
+        "slugs".to_string(),
+        array_prop(
+            "Optional list of explicit project slugs to inspect/prune. Required to remove orphaned projects/<slug>/ directories without a _registry:<slug> entry.",
+            "string",
+        ),
+    );
+
+    Tool {
+        name: "codegraph_prune_stale_indexes".to_string(),
+        description: Some(
+            "Inspect or prune stale project indexes from the shared graph.db and ~/.codegraph/projects/. Defaults to dryRun=true (no mutations). Protects active workspaces, unmounted/offline drive roots, unsafe slugs, and non-empty memory/ directories unless includeWithMemory=true. Orphaned projects/<slug>/ directories without _registry:<slug> require explicit confirmation via slugs."
+                .to_string(),
+        ),
+        input_schema: ToolInputSchema {
+            schema_type: "object".to_string(),
+            properties: Some(properties),
+            required: None,
+        },
+    }
+}
+
 fn find_implementors_tool() -> Tool {
     let mut properties = HashMap::new();
     properties.insert(
@@ -1734,14 +1780,14 @@ mod tests {
     #[test]
     fn test_get_all_tools_count() {
         let tools = get_all_tools();
-        // Analysis: 11, Search: 8, Navigation: 3, Memory: 7, Dead Imports: 1, Ops: 1, Admin: 3, Docs: 7, PR: 1 = 42 community tools
+        // Analysis: 11, Search: 8, Navigation: 3, Memory: 7, Dead Imports: 1, Ops: 1, Admin: 4, Docs: 7, PR: 1 = 43 community tools
         // (12 premium tools moved to pro edition: scan_security, analyze_coupling, find_unused_code,
         //  find_duplicates, find_similar, cluster_symbols, compare_symbols, cross_project_search,
         //  mine_git_history, mine_git_history_for_file, search_git_history)
         assert_eq!(
             tools.len(),
-            42,
-            "Expected 42 community tools, got {}",
+            43,
+            "Expected 43 community tools, got {}",
             tools.len()
         );
     }

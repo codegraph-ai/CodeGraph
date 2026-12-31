@@ -191,6 +191,30 @@ struct Args {
     /// `CODEGRAPH_MAX_THREADS` when the flag is not given.
     #[arg(long)]
     max_threads: Option<usize>,
+
+    /// Inspect and optionally prune stale project indexes from the shared
+    /// `graph.db` and `~/.codegraph/projects/`, printing a JSON report.
+    #[arg(long)]
+    prune_stale: bool,
+
+    /// With `--prune-stale`: report candidates without deleting any RocksDB
+    /// keys or project directories.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// With `--prune-stale`: include missing non-worktree repositories.
+    #[arg(long)]
+    include_missing: bool,
+
+    /// With `--prune-stale`: allow pruning entries whose
+    /// `projects/<slug>/memory/` directory is non-empty.
+    #[arg(long)]
+    include_with_memory: bool,
+
+    /// With `--prune-stale`: restrict inspection/pruning to these slug(s).
+    /// Repeatable or comma-separated.
+    #[arg(long, value_delimiter = ',')]
+    slug: Vec<String>,
 }
 
 impl Args {
@@ -562,6 +586,27 @@ async fn run(args: Args, budget: ThreadBudget) {
             eprintln!("connect failed: {e}");
             std::process::exit(1);
         }
+        return;
+    }
+
+    if args.prune_stale {
+        let slug_filter = if args.slug.is_empty() {
+            None
+        } else {
+            Some(args.slug.iter().map(|s| s.trim().to_string()).collect())
+        };
+        let opts = codegraph_server::mcp::engine::PruneOptions {
+            dry_run: args.dry_run,
+            include_missing_repos: args.include_missing,
+            include_with_memory: args.include_with_memory,
+            active_seeds: args.workspace.clone(),
+            slug_filter,
+        };
+        let report = codegraph_server::mcp::engine::prune_stale_indexes(&opts);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
         return;
     }
 
@@ -1030,6 +1075,27 @@ mod engine_args_tests {
         // HTTP flags are never forwarded to auto-spawned `--serve` engines.
         let got = forwarded(&["--connect", "--http", "127.0.0.1:9999", "--http-token", "x"]);
         assert!(!got.iter().any(|a| a.starts_with("--http")));
+    }
+
+    #[test]
+    fn prune_stale_flags_parse_repeatable_and_csv_slugs() {
+        let parsed = Args::try_parse_from([
+            "codegraph-server",
+            "--prune-stale",
+            "--dry-run",
+            "--include-missing",
+            "--include-with-memory",
+            "--slug",
+            "alpha-1111",
+            "--slug",
+            "beta-2222,gamma-3333",
+        ])
+        .unwrap();
+        assert!(parsed.prune_stale);
+        assert!(parsed.dry_run);
+        assert!(parsed.include_missing);
+        assert!(parsed.include_with_memory);
+        assert_eq!(parsed.slug, vec!["alpha-1111", "beta-2222", "gamma-3333"]);
     }
 }
 

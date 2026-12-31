@@ -449,7 +449,7 @@ fn relative_or_normalized_path(node_path: &str, workspace_norm: Option<&str>) ->
     norm_path
 }
 
-fn extract_workspace_from_registry_value(value: &[u8]) -> Option<String> {
+pub(crate) fn extract_workspace_from_registry_value(value: &[u8]) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(value)
         .ok()
         .and_then(|v| {
@@ -459,7 +459,7 @@ fn extract_workspace_from_registry_value(value: &[u8]) -> Option<String> {
         })
 }
 
-fn extract_git_common_dir_from_registry_value(value: &[u8]) -> Option<String> {
+pub(crate) fn extract_git_common_dir_from_registry_value(value: &[u8]) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(value)
         .ok()
         .and_then(|v| {

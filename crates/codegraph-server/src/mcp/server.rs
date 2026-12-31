@@ -3816,6 +3816,53 @@ impl McpServer {
                 }))
             }
 
+            // ==================== Prune Stale Indexes ====================
+            "codegraph_prune_stale_indexes" => {
+                let dry_run = args
+                    .get("dryRun")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let include_missing_repos = args
+                    .get("includeMissing")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let include_with_memory = args
+                    .get("includeWithMemory")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let slug_filter = match args.get("slugs") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::Array(arr)) => {
+                        let mut slugs = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item
+                                .as_str()
+                                .ok_or("slugs parameter must be an array of strings")?;
+                            slugs.push(s.trim().to_string());
+                        }
+                        Some(slugs)
+                    }
+                    Some(_) => {
+                        return Err("slugs parameter must be an array of strings".to_string());
+                    }
+                };
+
+                let opts = super::engine::PruneOptions {
+                    dry_run,
+                    include_missing_repos,
+                    include_with_memory,
+                    active_seeds: self.backend.workspace_folders.clone(),
+                    slug_filter,
+                };
+                let report =
+                    tokio::task::spawn_blocking(move || super::engine::prune_stale_indexes(&opts))
+                        .await
+                        .map_err(|e| format!("Failed to run stale index prune task: {e}"))?;
+
+                serde_json::to_value(&report)
+                    .map_err(|e| format!("Failed to serialize prune report: {e}"))
+            }
+
             // ==================== Docs Tools ====================
             "codegraph_index_markdown" => {
                 let path = args
