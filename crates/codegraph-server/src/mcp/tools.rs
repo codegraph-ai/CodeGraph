@@ -279,7 +279,7 @@ fn get_call_graph_tool() -> Tool {
     );
     properties.insert(
         "line".to_string(),
-        number_prop("Line number of the function (0-indexed)", None),
+        number_prop("Line number of the function (1-based)", None),
     );
     properties.insert(
         "depth".to_string(),
@@ -319,7 +319,7 @@ fn analyze_impact_tool() -> Tool {
     );
     properties.insert(
         "line".to_string(),
-        number_prop("Line number of the symbol (0-indexed)", None),
+        number_prop("Line number of the symbol (1-based)", None),
     );
     properties.insert(
         "changeType".to_string(),
@@ -356,7 +356,7 @@ fn get_ai_context_tool() -> Tool {
     );
     properties.insert(
         "line".to_string(),
-        number_prop("Line number (0-indexed)", None),
+        number_prop("Line number (1-based)", None),
     );
     properties.insert(
         "intent".to_string(),
@@ -392,7 +392,7 @@ fn get_edit_context_tool() -> Tool {
     );
     properties.insert(
         "line".to_string(),
-        number_prop("Line number being edited (0-indexed)", None),
+        number_prop("Line number being edited (1-based)", None),
     );
     properties.insert(
         "maxTokens".to_string(),
@@ -459,7 +459,7 @@ fn find_related_tests_tool() -> Tool {
     );
     properties.insert(
         "line".to_string(),
-        number_prop("Line number (0-indexed)", Some(0.0)),
+        number_prop("Line number (1-based)", Some(1.0)),
     );
     properties.insert(
         "limit".to_string(),
@@ -487,7 +487,7 @@ fn get_symbol_info_tool() -> Tool {
     );
     properties.insert(
         "line".to_string(),
-        number_prop("Line number of the symbol (0-indexed)", None),
+        number_prop("Line number of the symbol (1-based)", None),
     );
     properties.insert(
         "includeReferences".to_string(),
@@ -517,7 +517,7 @@ fn analyze_complexity_tool() -> Tool {
     properties.insert(
         "line".to_string(),
         number_prop(
-            "Optional line number to analyze a specific function (0-indexed)",
+            "Optional line number to analyze a specific function (1-based)",
             None,
         ),
     );
@@ -707,7 +707,7 @@ fn traverse_graph_tool() -> Tool {
     properties.insert(
         "line".to_string(),
         number_prop(
-            "0-based line number of the symbol. Use with uri to identify the starting symbol.",
+            "1-based line number of the symbol. Use with uri to identify the starting symbol.",
             None,
         ),
     );
@@ -814,7 +814,7 @@ fn get_callers_tool() -> Tool {
     properties.insert(
         "line".to_string(),
         number_prop(
-            "0-based line number of the function. Use with uri to identify the function.",
+            "1-based line number of the function. Use with uri to identify the function.",
             None,
         ),
     );
@@ -847,7 +847,7 @@ fn get_callees_tool() -> Tool {
     properties.insert(
         "line".to_string(),
         number_prop(
-            "0-based line number of the function. Use with uri to identify the function.",
+            "1-based line number of the function. Use with uri to identify the function.",
             None,
         ),
     );
@@ -880,7 +880,7 @@ fn get_detailed_symbol_tool() -> Tool {
     properties.insert(
         "line".to_string(),
         number_prop(
-            "0-based line number of the symbol. Use with uri to identify the symbol.",
+            "1-based line number of the symbol. Use with uri to identify the symbol.",
             None,
         ),
     );
