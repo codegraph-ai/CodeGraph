@@ -4346,6 +4346,17 @@ mod tests {
         }
     }
 
+    /// Build a platform-native absolute path under the system temp directory.
+    fn test_path(relative: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        for segment in relative.split('/') {
+            if !segment.is_empty() {
+                path.push(segment);
+            }
+        }
+        path
+    }
+
     mod workspace_paths {
         use super::*;
 
@@ -4353,42 +4364,39 @@ mod tests {
             InitializeParams::default()
         }
 
-        fn uri(path: &str) -> Url {
+        fn uri(path: &Path) -> Url {
             Url::from_file_path(path).expect("test path must be absolute")
         }
 
         #[test]
         fn prefers_workspace_folders() {
+            let from_folders = test_path("from-folders");
+            let from_root_uri = test_path("from-root-uri");
             let mut p = params();
             p.workspace_folders = Some(vec![WorkspaceFolder {
-                uri: uri("/tmp/from-folders"),
+                uri: uri(&from_folders),
                 name: "w".into(),
             }]);
             #[allow(deprecated)]
             {
-                p.root_uri = Some(uri("/tmp/from-root-uri"));
+                p.root_uri = Some(uri(&from_root_uri));
             }
 
-            assert_eq!(
-                workspace_paths_from(&p),
-                vec![std::path::PathBuf::from("/tmp/from-folders")]
-            );
+            assert_eq!(workspace_paths_from(&p), vec![from_folders]);
         }
 
         #[test]
         fn falls_back_to_root_uri() {
             // The case that was broken: a client sending only rootUri got a
             // server whose memory subsystem never initialised.
+            let from_root_uri = test_path("from-root-uri");
             let mut p = params();
             #[allow(deprecated)]
             {
-                p.root_uri = Some(uri("/tmp/from-root-uri"));
+                p.root_uri = Some(uri(&from_root_uri));
             }
 
-            assert_eq!(
-                workspace_paths_from(&p),
-                vec![std::path::PathBuf::from("/tmp/from-root-uri")]
-            );
+            assert_eq!(workspace_paths_from(&p), vec![from_root_uri]);
         }
 
         #[test]
@@ -4409,17 +4417,15 @@ mod tests {
         fn empty_folder_list_is_treated_as_absent() {
             // Some clients send [] together with a usable rootUri; taking the
             // empty list at face value would strand them.
+            let from_root_uri = test_path("from-root-uri");
             let mut p = params();
             p.workspace_folders = Some(vec![]);
             #[allow(deprecated)]
             {
-                p.root_uri = Some(uri("/tmp/from-root-uri"));
+                p.root_uri = Some(uri(&from_root_uri));
             }
 
-            assert_eq!(
-                workspace_paths_from(&p),
-                vec![std::path::PathBuf::from("/tmp/from-root-uri")]
-            );
+            assert_eq!(workspace_paths_from(&p), vec![from_root_uri]);
         }
 
         #[test]
@@ -4427,11 +4433,11 @@ mod tests {
             let mut p = params();
             p.workspace_folders = Some(vec![
                 WorkspaceFolder {
-                    uri: uri("/tmp/one"),
+                    uri: uri(&test_path("one")),
                     name: "one".into(),
                 },
                 WorkspaceFolder {
-                    uri: uri("/tmp/two"),
+                    uri: uri(&test_path("two")),
                     name: "two".into(),
                 },
             ]);
@@ -4462,6 +4468,7 @@ mod tests {
             CodeGraph::in_memory().expect("Failed to create graph"),
         ));
 
+        let file_path = test_path("test/file.rs").to_string_lossy().to_string();
         let (func1_id, func2_id) = {
             let mut g = graph.write().await;
 
@@ -4471,10 +4478,7 @@ mod tests {
                 "name".to_string(),
                 PropertyValue::String("test_function".to_string()),
             );
-            props1.insert(
-                "path".to_string(),
-                PropertyValue::String("/test/file.rs".to_string()),
-            );
+            props1.insert("path".to_string(), PropertyValue::String(file_path.clone()));
             props1.insert("line_start".to_string(), PropertyValue::Int(10));
             props1.insert("line_end".to_string(), PropertyValue::Int(20));
             props1.insert("col_start".to_string(), PropertyValue::Int(0));
@@ -4491,10 +4495,7 @@ mod tests {
                 "name".to_string(),
                 PropertyValue::String("caller_function".to_string()),
             );
-            props2.insert(
-                "path".to_string(),
-                PropertyValue::String("/test/file.rs".to_string()),
-            );
+            props2.insert("path".to_string(), PropertyValue::String(file_path));
             props2.insert("line_start".to_string(), PropertyValue::Int(30));
             props2.insert("line_end".to_string(), PropertyValue::Int(40));
             props2.insert("col_start".to_string(), PropertyValue::Int(0));
