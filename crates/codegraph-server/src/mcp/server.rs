@@ -1676,19 +1676,6 @@ impl McpServer {
         }
     }
 
-    /// `&self` request dispatch for the socket engine (Model B): serves many
-    /// concurrent connections against one shared, already-indexed server.
-    /// Mirrors [`Self::handle_request`] but never mutates — `initialize` is
-    /// answered statically and indexing happened once at engine load. Returns
-    /// `None` for notifications (no response written).
-    pub(crate) async fn handle_request_shared(
-        &self,
-        request: JsonRpcRequest,
-    ) -> Option<JsonRpcResponse> {
-        self.handle_request_shared_with_filter(request, None, None)
-            .await
-    }
-
     /// Shared dispatch with optional per-connection tool filtering (`--profile`
     /// and/or `--allow-tools` sent by a `--connect` shim in its attach frame).
     pub(crate) async fn handle_request_shared_with_filter(

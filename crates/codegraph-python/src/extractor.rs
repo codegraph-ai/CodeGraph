@@ -11,7 +11,6 @@ use crate::visitor::{extract_decorators, extract_docstring};
 use codegraph_parser_api::{
     CallRelation, ClassEntity, CodeIR, ComplexityBuilder, ComplexityMetrics, FunctionEntity,
     ImportRelation, InheritanceRelation, ModuleEntity, Parameter, TraitEntity,
-    BODY_PREFIX_MAX_CHARS,
     truncate_body_prefix,
 };
 use std::path::Path;

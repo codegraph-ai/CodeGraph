@@ -1581,18 +1581,15 @@ mod tests {
             }
         }
         // Read first SSE event (roots/list request)
-        let mut roots_req_id = None;
-        loop {
+        let roots_req_id = loop {
             let mut line = String::new();
             sse_reader.read_line(&mut line).await.unwrap();
             if let Some(data) = line.strip_prefix("data: ") {
                 let v: Value = serde_json::from_str(data.trim()).unwrap();
                 assert_eq!(v["method"], "roots/list");
-                roots_req_id = Some(v["id"].clone());
-                break;
+                break v["id"].clone();
             }
-        }
-        let roots_req_id = roots_req_id.unwrap();
+        };
 
         // Reply to roots/list on a second POST /mcp
         let ws_uri = format!(

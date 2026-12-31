@@ -6,6 +6,10 @@
 //! This module contains the domain logic for finding unused code symbols.
 //! It has no dependency on tower-lsp, MCP protocol types, or serde_json::Value.
 
+// Kept for the pro `find_unused_code` tool (see `mcp/tools.rs:1738`);
+// community builds only call helpers such as `is_test_node`.
+#![allow(dead_code)]
+
 use crate::ai_query::QueryEngine;
 use crate::domain::node_props;
 use codegraph::{CodeGraph, NodeId, NodeType};

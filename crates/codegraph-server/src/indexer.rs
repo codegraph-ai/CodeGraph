@@ -23,6 +23,7 @@ use tokio::sync::{Mutex, RwLock};
 /// list instead, so `--exclude`, `.codegraphignore` and most of the default
 /// exclusions kept generated files out of the initial index and then let every
 /// later write to them straight back in (issue #23).
+#[cfg(test)]
 pub(crate) fn is_excluded_entry(
     config: &IndexConfig,
     exclude_set: &globset::GlobSet,

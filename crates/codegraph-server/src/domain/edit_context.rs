@@ -154,6 +154,7 @@ const COMPACT_TRUNCATION_MARKER: &str = "... [truncated]";
 const ENVELOPE_SHELL: &str =
     r#"{"symbol":,"callers":[],"tests":[],"memories":[],"recentChanges":[],"metadata":}"#;
 
+#[cfg(test)]
 #[inline]
 fn estimate_tokens(s: &str) -> usize {
     tokens_for_bytes(s.len())

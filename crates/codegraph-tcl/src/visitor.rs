@@ -10,7 +10,6 @@
 
 use codegraph_parser_api::{
     CallRelation, ClassEntity, ComplexityMetrics, FunctionEntity, ImportRelation, Parameter,
-    BODY_PREFIX_MAX_CHARS,
     truncate_body_prefix,
 };
 use tree_sitter::Node;

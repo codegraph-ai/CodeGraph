@@ -118,7 +118,6 @@ impl CodeGraphBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::domain::complexity::{complexity_grade, file_grade};
 
     #[test]
