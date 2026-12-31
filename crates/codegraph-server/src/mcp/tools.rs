@@ -1664,9 +1664,15 @@ fn search_by_pattern_tool() -> Tool {
             "Search code using regex patterns across function bodies, signatures, names, and \
              docstrings. USE WHEN: finding specific code patterns (e.g., 'unwrap\\(\\)' calls, \
              SQL queries, error handling patterns). More precise than symbol_search when you know \
-             the exact pattern. Returns matches with node_id, name, kind, path, line range, \
-             matched_in (which scope matched), matched_text (snippet up to 200 chars), and \
-             signature."
+             the exact pattern. Use scope='function_body' (canonical) or 'any' to search bodies: \
+             indexed body_prefix (1024 bytes) is checked first, with cached on-disk fallback to \
+             the full symbol line range when body_prefix did not match and is truncated (near/at \
+             1024 bytes) or missing on a function with a valid path and line range. Returns \
+             matches (node_id, name, kind, path, line_start, line_end, matched_in, matched_text \
+             snippet centered around the match, ~200 chars, signature), total_matches, has_more \
+             (true when total_matches > limit), disk_fallback_scanned, unreadable_truncated_nodes, \
+             and optional truncated_warning (set when some long/unindexed bodies could not be \
+             verified on disk — verify with rg or read_file if present)."
                 .to_string(),
         ),
         input_schema: ToolInputSchema {
