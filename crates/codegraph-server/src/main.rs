@@ -103,9 +103,15 @@ struct Args {
     ///   - `security` — pro security tools only (empty on community)
     ///
     /// Also reads `CODEGRAPH_TOOL_PROFILE` env var when the flag is unset.
-    /// MCP mode only — LSP mode ignores this.
+    /// MCP / `--connect` mode only — LSP mode ignores this.
     #[arg(long)]
     profile: Option<String>,
+
+    /// Comma-separated list of MCP tool names to expose in `tools/list`.
+    /// When non-empty, overrides `--profile`. Also reads `CODEGRAPH_ALLOW_TOOLS`
+    /// env var when the flag is unset. MCP / `--connect` mode only.
+    #[arg(long, value_delimiter = ',')]
+    allow_tools: Vec<String>,
 
     /// Skip embedding generation — build the graph and serve structural
     /// tools only. The ONNX model is never loaded (faster startup, lower
@@ -150,7 +156,7 @@ struct Args {
     #[arg(long)]
     connect: bool,
 
-    /// Unix socket path for `--serve` / `--connect`
+    /// Unix socket path (or Windows Named Pipe seed/name) for `--serve` / `--connect`
     /// (default: ~/.codegraph/cg-engine.sock).
     #[arg(long)]
     socket: Option<PathBuf>,
@@ -174,6 +180,29 @@ impl Args {
                     .and_then(|v| v.trim().parse().ok())
             })
             .filter(|&n| n > 0)
+    }
+
+    fn resolved_profile(&self) -> Option<String> {
+        self.profile
+            .clone()
+            .or_else(|| std::env::var("CODEGRAPH_TOOL_PROFILE").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn resolved_allow_tools(&self) -> Vec<String> {
+        let raw: Vec<String> = if !self.allow_tools.is_empty() {
+            self.allow_tools.clone()
+        } else {
+            std::env::var("CODEGRAPH_ALLOW_TOOLS")
+                .ok()
+                .map(|v| v.split(',').map(|s| s.to_string()).collect())
+                .unwrap_or_default()
+        };
+        raw.into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
     }
 }
 
@@ -463,12 +492,19 @@ async fn run(args: Args, budget: ThreadBudget) {
     // when the agent closes stdin or the engine drops the connection.
     if args.connect {
         let sock = args.socket.clone().unwrap_or_else(default_socket_path);
+        let explicit_workspace = !args.workspace.is_empty();
         let workspace =
             args.workspace.first().cloned().unwrap_or_else(|| {
                 std::env::current_dir().expect("Failed to get current directory")
             });
+        let opts = codegraph_server::mcp::engine::ConnectOptions {
+            explicit_workspace,
+            profile: args.resolved_profile(),
+            allow_tools: args.resolved_allow_tools(),
+        };
         if let Err(e) =
-            codegraph_server::mcp::engine::connect(&sock, workspace, &engine_args(&args)).await
+            codegraph_server::mcp::engine::connect(&sock, workspace, &engine_args(&args), opts)
+                .await
         {
             eprintln!("connect failed: {e}");
             std::process::exit(1);
@@ -586,6 +622,9 @@ async fn run(args: Args, budget: ThreadBudget) {
 
     if args.mcp {
         // MCP mode
+        let profile_str = args.resolved_profile().unwrap_or_default();
+        let allow_tools = args.resolved_allow_tools();
+
         let workspaces = if args.workspace.is_empty() {
             vec![std::env::current_dir().expect("Failed to get current directory")]
         } else {
@@ -603,16 +642,13 @@ async fn run(args: Args, budget: ThreadBudget) {
             tracing::info!("Excluding: {:?}", args.exclude);
         }
 
-        // Resolve tool profile: --profile takes precedence over env var,
-        // both fall through to All when unset/unknown.
-        let profile_str = args
-            .profile
-            .clone()
-            .or_else(|| std::env::var("CODEGRAPH_TOOL_PROFILE").ok())
-            .unwrap_or_default();
+        // Resolve tool profile and optional explicit allowlist.
         let tool_profile = codegraph_server::mcp::tools::ToolProfile::from_str_or_all(&profile_str);
         if !profile_str.is_empty() {
             tracing::info!("Tool profile: {:?} (from '{}')", tool_profile, profile_str);
+        }
+        if !allow_tools.is_empty() {
+            tracing::info!("Tool allowlist: {} tool(s)", allow_tools.len());
         }
 
         let mut server = codegraph_server::mcp::McpServer::new(
@@ -624,6 +660,7 @@ async fn run(args: Args, budget: ThreadBudget) {
         )
         .with_split_identifiers(args.split_identifiers)
         .with_tool_profile(tool_profile)
+        .with_allow_tools(allow_tools)
         .with_graph_only(args.graph_only);
         codegraph_server::crash_phase::mark("serving");
         if let Err(e) = server.run().await {
@@ -833,9 +870,16 @@ mod engine_args_tests {
 
     #[test]
     fn per_client_settings_stay_with_the_client() {
-        // A shared engine would apply one client's profile to every client.
-        let got = forwarded(&["--connect", "--profile", "core"]);
+        // A shared engine would apply one client's profile/allowlist to every client.
+        let got = forwarded(&[
+            "--connect",
+            "--profile",
+            "core",
+            "--allow-tools",
+            "codegraph_symbol_search,codegraph_get_callers",
+        ]);
         assert!(!got.iter().any(|a| a == "--profile" || a == "core"));
+        assert!(!got.iter().any(|a| a == "--allow-tools" || a.contains("codegraph_symbol_search")));
         // And graph-only is not forced on when the client did not ask for it.
         assert!(!got.iter().any(|a| a == "--graph-only"));
     }

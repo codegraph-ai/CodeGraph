@@ -94,9 +94,38 @@ use crate::memory::{self, MemoryManager};
 use crate::parser_registry::ParserRegistry;
 use codegraph::{CodeGraph, NamespacedBackend, StorageBackend};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
+
+/// Parse a `file://` URI (including Windows `file:///C:/foo%20bar` and
+/// percent-encoded paths) or a plain filesystem path into a [`PathBuf`].
+pub(crate) fn parse_file_uri_or_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        if let Ok(url) = tower_lsp::lsp_types::Url::parse(trimmed) {
+            if let Ok(path) = url.to_file_path() {
+                return Some(path);
+            }
+        }
+        // Fallback for non-RFC file:// strings (e.g. `file://C:/path` or raw backslashes)
+        let rest = &trimmed[7..];
+        #[cfg(windows)]
+        {
+            let stripped = rest.strip_prefix('/').unwrap_or(rest);
+            return (!stripped.is_empty()).then(|| PathBuf::from(stripped));
+        }
+        #[cfg(not(windows))]
+        {
+            return (!rest.is_empty()).then(|| PathBuf::from(rest));
+        }
+    }
+    Some(PathBuf::from(trimmed))
+}
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "codegraph";
@@ -951,6 +980,17 @@ impl McpBackend {
         }
     }
 
+    /// Attach the shared VectorEngine from MemoryManager to QueryEngine if not
+    /// already attached (no-op in `--graph-only` mode).
+    async fn ensure_query_vector_engine(&self) {
+        if self.graph_only || self.query_engine.has_vector_engine().await {
+            return;
+        }
+        if let Some(engine) = self.memory_manager.get_vector_engine().await {
+            self.query_engine.set_vector_engine(engine).await;
+        }
+    }
+
     /// Index the workspace. Returns (total_files, files_actually_parsed).
     pub async fn index_workspace(&self) -> (usize, usize) {
         let config = self.index_config();
@@ -967,6 +1007,11 @@ impl McpBackend {
                     tracing::warn!("Failed to initialize memory manager: {:?}", e);
                 }
             }
+            // Attach VectorEngine unconditionally before the files_parsed /
+            // graph_has_data guard so later add_directory_to_index /
+            // add_files_to_index calls can embed symbols even after an empty
+            // workspace startup.
+            self.ensure_query_vector_engine().await;
         }
 
         // Delegate to the shared Indexer (handles dir walk, hashing, cross-file
@@ -998,9 +1043,7 @@ impl McpBackend {
             // analyze_impact, etc.) work on the graph alone.
             if self.graph_only {
                 tracing::info!("Graph-only mode — skipping embedding generation");
-            } else if let Some(engine) = self.memory_manager.get_vector_engine().await {
-                self.query_engine.set_vector_engine(engine).await;
-
+            } else if self.query_engine.has_vector_engine().await {
                 // Load persisted vectors synchronously (fast — just reads from RocksDB)
                 let load = self
                     .query_engine
@@ -1202,9 +1245,12 @@ impl McpBackend {
             // Rebuild query indexes
             self.query_engine.build_indexes().await;
             // Incrementally re-embed updated symbols
-            for path in paths.iter().chain(dependent_files.iter()) {
-                let path_str = path.to_string_lossy().to_string();
-                self.query_engine.update_file_vectors(&path_str).await;
+            if !self.graph_only {
+                self.ensure_query_vector_engine().await;
+                for path in paths.iter().chain(dependent_files.iter()) {
+                    let path_str = path.to_string_lossy().to_string();
+                    self.query_engine.update_file_vectors(&path_str).await;
+                }
             }
         }
 
@@ -1235,7 +1281,8 @@ impl McpBackend {
             // Rebuild indexes
             self.query_engine.build_indexes().await;
 
-            if embed {
+            if embed && !self.graph_only {
+                self.ensure_query_vector_engine().await;
                 tracing::info!("Embedding symbols from {:?}...", dir);
                 self.query_engine.build_symbol_vectors().await;
             }
@@ -1263,6 +1310,8 @@ pub struct McpServer {
     pro_provider: Arc<dyn super::pro_hooks::ProToolProvider>,
     /// Tool surface filter (defaults to `All` — pre-0.16.5 behavior)
     tool_profile: ToolProfile,
+    /// Optional explicit allowlist of MCP tool names (overrides `tool_profile` when non-empty)
+    allow_tools: Option<HashSet<String>>,
 }
 
 impl McpServer {
@@ -1305,6 +1354,7 @@ impl McpServer {
             _file_watcher: None,
             pro_provider,
             tool_profile: ToolProfile::All,
+            allow_tools: None,
         }
     }
 
@@ -1312,6 +1362,18 @@ impl McpServer {
     /// `run()` to take effect. Returns self for builder-style chaining.
     pub fn with_tool_profile(mut self, profile: ToolProfile) -> Self {
         self.tool_profile = profile;
+        self
+    }
+
+    /// Restrict `tools/list` to an explicit set of tool names. When non-empty,
+    /// takes precedence over `tool_profile`.
+    pub fn with_allow_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        let set: HashSet<String> = names
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.allow_tools = if set.is_empty() { None } else { Some(set) };
         self
     }
 
@@ -1568,6 +1630,18 @@ impl McpServer {
         &self,
         request: JsonRpcRequest,
     ) -> Option<JsonRpcResponse> {
+        self.handle_request_shared_with_filter(request, None, None)
+            .await
+    }
+
+    /// Shared dispatch with optional per-connection tool filtering (`--profile`
+    /// and/or `--allow-tools` sent by a `--connect` shim in its attach frame).
+    pub(crate) async fn handle_request_shared_with_filter(
+        &self,
+        request: JsonRpcRequest,
+        profile_override: Option<ToolProfile>,
+        allow_override: Option<&HashSet<String>>,
+    ) -> Option<JsonRpcResponse> {
         let id = request.id.clone();
         let resp = match request.method.as_str() {
             "initialize" => {
@@ -1593,7 +1667,10 @@ impl McpServer {
                 JsonRpcResponse::success(id, serde_json::to_value(result).unwrap())
             }
             "ping" => JsonRpcResponse::success(id, serde_json::to_value(PingResult {}).unwrap()),
-            "tools/list" => self.handle_tools_list(id).await,
+            "tools/list" => {
+                self.handle_tools_list_filtered(id, profile_override, allow_override)
+                    .await
+            }
             "tools/call" => self.tools_call_response(id, request.params).await,
             "resources/list" => self.handle_resources_list(id).await,
             "resources/read" => self.handle_resources_read(id, request.params).await,
@@ -1621,21 +1698,8 @@ impl McpServer {
         if let Some(roots) = &init_params.roots {
             let root_paths: Vec<PathBuf> = roots
                 .iter()
-                .filter_map(|r| {
-                    r.uri
-                        .strip_prefix("file://")
-                        .map(PathBuf::from)
-                        .or_else(|| {
-                            // Accept bare paths too
-                            let p = PathBuf::from(&r.uri);
-                            if p.is_absolute() {
-                                Some(p)
-                            } else {
-                                None
-                            }
-                        })
-                })
-                .filter(|p| p.is_dir())
+                .filter_map(|r| parse_file_uri_or_path(&r.uri))
+                .filter(|p| p.is_absolute() && p.is_dir())
                 .collect();
 
             if !root_paths.is_empty() {
@@ -1685,22 +1749,41 @@ impl McpServer {
     }
 
     async fn handle_tools_list(&self, id: Option<Value>) -> JsonRpcResponse {
-        // Filter community tools by the active profile. `All` matches every
-        // tool (pre-0.16.5 behavior); narrower profiles cut the surface
-        // exposed to the agent to reduce prompt-context cost.
+        self.handle_tools_list_filtered(id, None, None).await
+    }
+
+    async fn handle_tools_list_filtered(
+        &self,
+        id: Option<Value>,
+        profile_override: Option<ToolProfile>,
+        allow_override: Option<&HashSet<String>>,
+    ) -> JsonRpcResponse {
+        let effective_allow = allow_override
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.allow_tools.as_ref().filter(|s| !s.is_empty()));
+        let effective_profile = profile_override.unwrap_or(self.tool_profile);
+
+        // Filter community tools by explicit allowlist (when set) or active profile.
         let tools = get_all_tools();
         let mut tools_json: Vec<Value> = tools
             .iter()
-            .filter(|t| tool_in_profile(&t.name, self.tool_profile))
+            .filter(|t| match effective_allow {
+                Some(allow) => allow.contains(&t.name),
+                None => tool_in_profile(&t.name, effective_profile),
+            })
             .map(|t| serde_json::to_value(t).unwrap())
             .collect();
 
-        // Pro tools are appended only under `All` or `Security` — the
-        // pro provider doesn't currently expose a categorisation, so we
-        // treat the entire pro surface as security-relevant.
-        let include_pro = matches!(self.tool_profile, ToolProfile::All | ToolProfile::Security);
+        // Pro tools are appended when matched by the allowlist, or under `All`/`Security`.
+        let include_pro = effective_allow.is_some()
+            || matches!(effective_profile, ToolProfile::All | ToolProfile::Security);
         if include_pro {
             for pro_tool in self.pro_provider.tools() {
+                if let Some(allow) = effective_allow {
+                    if !allow.contains(pro_tool.name.as_str()) {
+                        continue;
+                    }
+                }
                 tools_json.push(serde_json::json!({
                     "name": pro_tool.name,
                     "description": pro_tool.description,
@@ -3480,16 +3563,10 @@ impl McpServer {
                     return Err("paths parameter is required (array of file paths)".to_string());
                 }
 
-                // Convert file:// URIs to plain paths
+                // Convert file:// URIs (including Windows file:///C:/...) to plain paths
                 let paths: Vec<PathBuf> = raw
                     .iter()
-                    .map(|s| {
-                        if let Some(p) = s.strip_prefix("file://") {
-                            PathBuf::from(p)
-                        } else {
-                            PathBuf::from(s)
-                        }
-                    })
+                    .filter_map(|s| parse_file_uri_or_path(s))
                     .collect();
 
                 let (indexed, failed) = self.backend.add_files_to_index(&paths).await;
@@ -5164,5 +5241,236 @@ mod quarantine_tests {
             "current generation must survive the sweep"
         );
         assert!(tmp.path().join("graph.db.notagen").exists());
+    }
+}
+
+#[cfg(test)]
+mod vector_engine_attachment_tests {
+    use super::McpBackend;
+    use crate::ai_query::QueryEngine;
+    use crate::index_state::IndexState;
+    use crate::indexer::Indexer;
+    use crate::memory::MemoryManager;
+    use crate::parser_registry::ParserRegistry;
+    use codegraph::CodeGraph;
+    use codegraph_memory::{EmbeddingBackend, VectorEngine};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, RwLock};
+
+    fn write_synthetic_static_model(dir: &Path) {
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"normalize":true,"hidden_dim":4}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"WhitespaceSplit"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"<unk>":0,"hello":1},"unk_token":"<unk>"}}"#,
+        )
+        .unwrap();
+
+        let header = br#"{"embeddings":{"dtype":"F32","shape":[2,4],"data_offsets":[0,32]}}"#;
+        let weights: [f32; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut safetensors = Vec::with_capacity(8 + header.len() + 32);
+        safetensors.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        safetensors.extend_from_slice(header);
+        for value in weights {
+            safetensors.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(dir.join("model.safetensors"), safetensors).unwrap();
+    }
+
+    fn ephemeral_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("codegraph-harness-")
+            .tempdir()
+            .unwrap()
+    }
+
+    fn create_ephemeral_backend(
+        workspace: PathBuf,
+        model_dir: &Path,
+        graph_only: bool,
+    ) -> McpBackend {
+        let graph = Arc::new(RwLock::new(
+            CodeGraph::in_memory().expect("in-memory graph"),
+        ));
+        let query_engine = Arc::new(QueryEngine::new(Arc::clone(&graph)));
+        let parsers = Arc::new(ParserRegistry::new());
+        let slug = "codegraph-harness-vector-attach".to_string();
+        let index_state = Arc::new(Mutex::new(IndexState::for_workspace(&slug, &workspace)));
+        let indexer = Arc::new(Indexer::new(Arc::clone(&parsers), Arc::clone(&index_state)));
+        let memory_manager = Arc::new(MemoryManager::with_model(
+            None,
+            EmbeddingBackend::Static(model_dir.to_path_buf()),
+        ));
+
+        McpBackend {
+            query_engine,
+            graph,
+            parsers,
+            memory_manager,
+            workspace_folders: vec![workspace],
+            project_slug: slug,
+            exclude_dirs: vec![],
+            max_files: 100,
+            indexer,
+            index_state,
+            graph_only,
+        }
+    }
+
+    #[tokio::test]
+    async fn index_workspace_empty_attaches_vector_engine() {
+        let ws = ephemeral_tempdir();
+        let model_dir = ephemeral_tempdir();
+        write_synthetic_static_model(model_dir.path());
+        let vec_engine =
+            Arc::new(VectorEngine::with_static_model(model_dir.path()).expect("load static model"));
+
+        let backend = create_ephemeral_backend(ws.path().to_path_buf(), model_dir.path(), false);
+        backend.memory_manager.set_engine(vec_engine).await;
+        assert!(!backend.query_engine.has_vector_engine().await);
+
+        let (total, parsed) = backend.index_workspace().await;
+        assert_eq!((total, parsed), (0, 0));
+        assert!(
+            backend.query_engine.has_vector_engine().await,
+            "empty workspace startup must still attach VectorEngine to QueryEngine"
+        );
+    }
+
+    #[tokio::test]
+    async fn index_workspace_graph_only_does_not_attach_vector_engine() {
+        let ws = ephemeral_tempdir();
+        let model_dir = ephemeral_tempdir();
+        write_synthetic_static_model(model_dir.path());
+        let vec_engine =
+            Arc::new(VectorEngine::with_static_model(model_dir.path()).expect("load static model"));
+
+        let backend = create_ephemeral_backend(ws.path().to_path_buf(), model_dir.path(), true);
+        backend.memory_manager.set_engine(vec_engine).await;
+
+        let (total, parsed) = backend.index_workspace().await;
+        assert_eq!((total, parsed), (0, 0));
+        assert!(!backend.query_engine.has_vector_engine().await);
+    }
+
+    #[tokio::test]
+    async fn add_directory_to_index_attaches_vector_engine_and_embeds() {
+        let ws = ephemeral_tempdir();
+        let extra = ephemeral_tempdir();
+        let model_dir = ephemeral_tempdir();
+        write_synthetic_static_model(model_dir.path());
+        std::fs::write(
+            extra.path().join("sample.rs"),
+            "pub fn hello_world() -> i32 { 42 }\n",
+        )
+        .unwrap();
+
+        let vec_engine =
+            Arc::new(VectorEngine::with_static_model(model_dir.path()).expect("load static model"));
+        let backend = create_ephemeral_backend(ws.path().to_path_buf(), model_dir.path(), false);
+        backend.memory_manager.set_engine(vec_engine).await;
+        assert!(!backend.query_engine.has_vector_engine().await);
+
+        let count = backend.add_directory_to_index(extra.path(), true).await;
+        assert_eq!(count, 1);
+        assert!(backend.query_engine.has_vector_engine().await);
+        assert!(
+            backend.query_engine.are_embeddings_ready(),
+            "add_directory_to_index(embed=true) must populate symbol vectors"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_files_to_index_attaches_vector_engine_and_embeds() {
+        let ws = ephemeral_tempdir();
+        let model_dir = ephemeral_tempdir();
+        write_synthetic_static_model(model_dir.path());
+        let file_path = ws.path().join("sample.rs");
+        std::fs::write(&file_path, "pub fn hello_file() -> i32 { 7 }\n").unwrap();
+
+        let vec_engine =
+            Arc::new(VectorEngine::with_static_model(model_dir.path()).expect("load static model"));
+        let backend = create_ephemeral_backend(ws.path().to_path_buf(), model_dir.path(), false);
+        backend.memory_manager.set_engine(vec_engine).await;
+        assert!(!backend.query_engine.has_vector_engine().await);
+
+        let (indexed, failed) = backend.add_files_to_index(&[file_path]).await;
+        assert_eq!((indexed, failed), (1, 0));
+        assert!(backend.query_engine.has_vector_engine().await);
+        assert!(
+            backend.query_engine.are_embeddings_ready(),
+            "add_files_to_index must populate symbol vectors when not graph_only"
+        );
+    }
+
+    #[test]
+    fn parse_file_uri_or_path_handles_windows_and_percent_encoding() {
+        use super::parse_file_uri_or_path;
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                parse_file_uri_or_path("file:///C:/Voice%20agent/src"),
+                Some(PathBuf::from(r"C:\Voice agent\src"))
+            );
+            assert_eq!(
+                parse_file_uri_or_path("file:///C:/Voice agent/src"),
+                Some(PathBuf::from(r"C:\Voice agent\src"))
+            );
+            assert_eq!(
+                parse_file_uri_or_path("file:///c%3A/go/repo"),
+                Some(PathBuf::from(r"c:\go\repo"))
+            );
+            assert_eq!(
+                parse_file_uri_or_path(r"C:\go\repo"),
+                Some(PathBuf::from(r"C:\go\repo"))
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                parse_file_uri_or_path("file:///home/user/my%20repo"),
+                Some(PathBuf::from("/home/user/my repo"))
+            );
+        }
+        assert_eq!(parse_file_uri_or_path("   "), None);
+    }
+
+    #[tokio::test]
+    async fn allow_tools_filters_tools_list() {
+        use super::McpServer;
+        let ws = ephemeral_tempdir();
+        let server = McpServer::new(
+            vec![ws.path().to_path_buf()],
+            vec![],
+            100,
+            codegraph_memory::EmbeddingBackend::parse("static"),
+            true,
+        )
+        .with_graph_only(true)
+        .with_allow_tools([
+            "codegraph_symbol_search".to_string(),
+            "codegraph_get_callers".to_string(),
+        ]);
+
+        let resp = server.handle_tools_list(Some(serde_json::json!(1))).await;
+        let tools = resp
+            .result
+            .unwrap()
+            .get("tools")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"codegraph_symbol_search"));
+        assert!(names.contains(&"codegraph_get_callers"));
     }
 }
