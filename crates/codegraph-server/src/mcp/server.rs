@@ -1328,6 +1328,47 @@ pub struct McpServer {
     allow_tools: Option<HashSet<String>>,
 }
 
+/// Build a filtered `tools/list` JSON-RPC response without requiring a loaded workspace.
+pub(crate) fn build_filtered_tools_list(
+    id: Option<Value>,
+    profile: ToolProfile,
+    allow_tools: Option<&HashSet<String>>,
+    pro_provider: &dyn super::pro_hooks::ProToolProvider,
+) -> JsonRpcResponse {
+    let effective_allow = allow_tools.filter(|s| !s.is_empty());
+
+    // Filter community tools by explicit allowlist (when set) or active profile.
+    let tools = get_all_tools();
+    let mut tools_json: Vec<Value> = tools
+        .iter()
+        .filter(|t| match effective_allow {
+            Some(allow) => allow.contains(&t.name),
+            None => tool_in_profile(&t.name, profile),
+        })
+        .map(|t| serde_json::to_value(t).unwrap())
+        .collect();
+
+    // Pro tools are appended when matched by the allowlist, or under `All`/`Security`.
+    let include_pro =
+        effective_allow.is_some() || matches!(profile, ToolProfile::All | ToolProfile::Security);
+    if include_pro {
+        for pro_tool in pro_provider.tools() {
+            if let Some(allow) = effective_allow {
+                if !allow.contains(pro_tool.name.as_str()) {
+                    continue;
+                }
+            }
+            tools_json.push(serde_json::json!({
+                "name": pro_tool.name,
+                "description": pro_tool.description,
+                "inputSchema": pro_tool.schema,
+            }));
+        }
+    }
+
+    JsonRpcResponse::success(id, serde_json::json!({ "tools": tools_json }))
+}
+
 impl McpServer {
     pub fn new(
         workspaces: Vec<PathBuf>,
@@ -1776,37 +1817,12 @@ impl McpServer {
             .filter(|s| !s.is_empty())
             .or_else(|| self.allow_tools.as_ref().filter(|s| !s.is_empty()));
         let effective_profile = profile_override.unwrap_or(self.tool_profile);
-
-        // Filter community tools by explicit allowlist (when set) or active profile.
-        let tools = get_all_tools();
-        let mut tools_json: Vec<Value> = tools
-            .iter()
-            .filter(|t| match effective_allow {
-                Some(allow) => allow.contains(&t.name),
-                None => tool_in_profile(&t.name, effective_profile),
-            })
-            .map(|t| serde_json::to_value(t).unwrap())
-            .collect();
-
-        // Pro tools are appended when matched by the allowlist, or under `All`/`Security`.
-        let include_pro = effective_allow.is_some()
-            || matches!(effective_profile, ToolProfile::All | ToolProfile::Security);
-        if include_pro {
-            for pro_tool in self.pro_provider.tools() {
-                if let Some(allow) = effective_allow {
-                    if !allow.contains(pro_tool.name.as_str()) {
-                        continue;
-                    }
-                }
-                tools_json.push(serde_json::json!({
-                    "name": pro_tool.name,
-                    "description": pro_tool.description,
-                    "inputSchema": pro_tool.schema,
-                }));
-            }
-        }
-
-        JsonRpcResponse::success(id, serde_json::json!({ "tools": tools_json }))
+        build_filtered_tools_list(
+            id,
+            effective_profile,
+            effective_allow,
+            self.pro_provider.as_ref(),
+        )
     }
 
     async fn handle_tools_call(

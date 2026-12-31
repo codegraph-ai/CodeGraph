@@ -138,7 +138,7 @@ pub(crate) fn windows_pipe_name(socket_path: &std::path::Path) -> String {
 /// Canonicalize a workspace path while stripping Windows' `\\?\` verbatim
 /// prefix on normal drive paths so `project_slug` and returned file paths match
 /// standalone `--mcp` mode and `file:///C:/...` URIs.
-fn normalize_workspace_path(workspace: PathBuf) -> PathBuf {
+pub(crate) fn normalize_workspace_path(workspace: PathBuf) -> PathBuf {
     let canon = workspace.canonicalize().unwrap_or(workspace);
     #[cfg(windows)]
     {
@@ -162,7 +162,7 @@ mod imp {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
     use tokio::sync::Mutex;
 
     use codegraph_memory::VectorEngine;
@@ -202,16 +202,62 @@ mod imp {
 
     type Registry = Arc<Mutex<HashMap<PathBuf, Arc<WorkspaceEntry>>>>;
 
-    struct Engine {
-        cfg: EngineConfig,
+    pub(crate) struct Engine {
+        pub(crate) cfg: EngineConfig,
         registry: Registry,
-        /// One model shared by every workspace; `None` if the model couldn't be
-        /// loaded (low memory) — workspaces then run graph-only.
-        shared_engine: Option<Arc<VectorEngine>>,
+        /// One model shared by every workspace; initialized asynchronously so
+        /// HTTP/IPC listeners can bind and answer `initialize`/`tools/list`
+        /// immediately without blocking on ONNX model load.
+        shared_engine: Arc<tokio::sync::OnceCell<Option<Arc<VectorEngine>>>>,
         /// Live request tracking — drives idle workspace eviction and idle-exit
         /// even while idle `--connect` relays keep their IPC pipes open.
         in_flight: AtomicUsize,
         last_request_at: AtomicU64,
+    }
+
+    impl Engine {
+        pub(crate) async fn wait_shared_engine(&self) -> Option<Arc<VectorEngine>> {
+            self.shared_engine
+                .get_or_init(|| async { load_shared_model(&self.cfg).await })
+                .await
+                .clone()
+        }
+
+        pub(crate) fn default_workspace(&self) -> PathBuf {
+            let ws = self
+                .cfg
+                .seeds
+                .first()
+                .cloned()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            normalize_workspace_path(ws)
+        }
+
+        pub(crate) async fn dispatch_request(
+            self: &Arc<Self>,
+            workspace: PathBuf,
+            req: crate::mcp::JsonRpcRequest,
+            profile: Option<ToolProfile>,
+            allow_tools: Option<&HashSet<String>>,
+        ) -> Option<crate::mcp::JsonRpcResponse> {
+            let req_now = now_unix();
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            self.last_request_at.store(req_now, Ordering::SeqCst);
+            let _eng_guard = AtomicCounterGuard {
+                counter: &self.in_flight,
+                last_ts: Some(&self.last_request_at),
+            };
+
+            let (server, entry) = get_or_load(self, workspace).await;
+            let _ws_guard = AtomicCounterGuard {
+                counter: &entry.in_flight,
+                last_ts: Some(&entry.last_used),
+            };
+
+            server
+                .handle_request_shared_with_filter(req, profile, allow_tools)
+                .await
+        }
     }
 
     #[derive(Debug, Default)]
@@ -279,8 +325,8 @@ mod imp {
         )
         .with_split_identifiers(engine.cfg.split_identifiers)
         .with_graph_only(engine.cfg.graph_only);
-        if let Some(shared) = &engine.shared_engine {
-            server.set_shared_engine(Arc::clone(shared)).await;
+        if let Some(shared) = engine.wait_shared_engine().await {
+            server.set_shared_engine(shared).await;
         }
         server.ensure_indexed().await;
         Arc::new(server)
@@ -525,46 +571,13 @@ mod imp {
         }
     }
 
-    pub async fn serve(cfg: EngineConfig) -> Result<(), String> {
-        // Held for the life of the engine so two concurrent auto-spawns don't
-        // both load the ONNX model and fight over the endpoint.
-        let _engine_lock = match acquire_engine_lock(&cfg.socket_path) {
-            EngineLock::Held(lock) => Some(lock),
-            EngineLock::Contended => {
-                tracing::info!("Engine: another instance owns this endpoint — exiting");
-                return Ok(());
-            }
-            EngineLock::Unavailable => None,
-        };
-
-        if engine_is_live(&cfg.socket_path).await {
-            tracing::info!("Engine: another instance is already live — exiting");
-            return Ok(());
-        }
-
-        // Best-effort cleanup of dead git/Pane worktree indices on engine start.
-        if !stale_prune_disabled() {
-            let seeds_for_prune = cfg.seeds.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let db_path = match crate::memory::shared_graph_db_path() {
-                    Ok(p) if p.exists() => p,
-                    _ => return (0, 0),
-                };
-                let projects_dir = crate::memory::codegraph_home_dir()
-                    .ok()
-                    .map(|d| d.join("projects"));
-                prune_dead_worktrees_in_db(&db_path, projects_dir.as_deref(), &seeds_for_prune)
-            })
-            .await;
-        }
-
-        // One model for the whole engine. Gate on free memory the same way the
-        // per-workspace path does, so a constrained box runs graph-only instead
-        // of OOM-crashing on the model load.
-        let shared_engine = if cfg.graph_only {
+    async fn load_shared_model(cfg: &EngineConfig) -> Option<Arc<VectorEngine>> {
+        if cfg.graph_only {
             tracing::info!("Engine: graph-only — not loading an embedding model");
-            None
-        } else {
+            return None;
+        }
+        let model = cfg.embedding_model.clone();
+        tokio::task::spawn_blocking(move || {
             let mut sys = sysinfo::System::new();
             sys.refresh_memory();
             let avail = sys.available_memory();
@@ -585,7 +598,7 @@ mod imp {
                         "Engine: available memory read as 0 MB — treating as a detection failure (common on macOS, where reclaimable memory is not counted as free) and proceeding with the shared model load. Set CODEGRAPH_SKIP_MEMORY_CHECK=1 to always bypass this check."
                     );
                 }
-                match VectorEngine::from_backend(model_cache_dir(), &cfg.embedding_model) {
+                match VectorEngine::from_backend(model_cache_dir(), &model) {
                     Ok(e) => {
                         tracing::info!("Engine: shared embedding model loaded");
                         Some(Arc::new(e))
@@ -596,38 +609,57 @@ mod imp {
                     }
                 }
             }
-        };
+        })
+        .await
+        .unwrap_or(None)
+    }
 
-        let socket_path = cfg.socket_path.clone();
-        let seeds = cfg.seeds.clone();
-        let engine = Arc::new(Engine {
-            cfg,
-            registry: Arc::new(Mutex::new(HashMap::new())),
-            shared_engine,
-            in_flight: AtomicUsize::new(0),
-            last_request_at: AtomicU64::new(now_unix()),
-        });
-
-        // Pre-load any seed workspaces (and drop their initial in-flight guard).
-        for ws in seeds {
-            let (_server, entry) = get_or_load(&engine, ws).await;
-            entry.in_flight.fetch_sub(1, Ordering::SeqCst);
+    fn spawn_background_housekeeping(engine: &Arc<Engine>, enable_idle_exit: bool) {
+        // Best-effort cleanup of dead git/Pane worktree indices on engine start.
+        if !stale_prune_disabled() {
+            let seeds_for_prune = engine.cfg.seeds.clone();
+            tokio::task::spawn_blocking(move || {
+                let db_path = match crate::memory::shared_graph_db_path() {
+                    Ok(p) if p.exists() => p,
+                    _ => return (0, 0),
+                };
+                let projects_dir = crate::memory::codegraph_home_dir()
+                    .ok()
+                    .map(|d| d.join("projects"));
+                prune_dead_worktrees_in_db(&db_path, projects_dir.as_deref(), &seeds_for_prune)
+            });
         }
 
-        // Idle monitor: evict idle workspaces from RAM and self-exit after
-        // `idle_timeout_secs` without any JSON-RPC request (even if idle
-        // `--connect` relays still hold open pipes).
+        // Warm up the shared ONNX model + seed workspaces in the background so
+        // listeners bind and respond to `initialize`/`tools/list` immediately.
         {
-            let engine = Arc::clone(&engine);
+            let engine = Arc::clone(engine);
+            tokio::spawn(async move {
+                let _ = engine.wait_shared_engine().await;
+                for ws in engine.cfg.seeds.clone() {
+                    let (_server, entry) = get_or_load(&engine, ws).await;
+                    entry.in_flight.fetch_sub(1, Ordering::SeqCst);
+                }
+            });
+        }
+
+        // Idle monitor: evict idle workspaces from RAM and (when enabled)
+        // self-exit after `idle_timeout_secs` without any JSON-RPC request.
+        {
+            let engine = Arc::clone(engine);
             let timeout = idle_timeout_secs();
             let ws_timeout = workspace_idle_timeout_secs();
-            let check = {
+            let check = if enable_idle_exit {
                 let base = if ws_timeout > 0 {
                     timeout.min(ws_timeout)
                 } else {
                     timeout
                 };
                 (base / 2).clamp(2, 30)
+            } else if ws_timeout > 0 {
+                (ws_timeout / 2).clamp(2, 30)
+            } else {
+                return;
             };
             tokio::spawn(async move {
                 loop {
@@ -636,12 +668,13 @@ mod imp {
                     if ws_timeout > 0 {
                         let _ = evict_idle_workspaces(&engine, ws_timeout, now).await;
                     }
-                    if engine.in_flight.load(Ordering::SeqCst) == 0 {
+                    if enable_idle_exit && engine.in_flight.load(Ordering::SeqCst) == 0 {
                         let last = engine.last_request_at.load(Ordering::SeqCst);
                         if now.saturating_sub(last) >= timeout {
                             tracing::info!(
                                 "Engine: idle {timeout}s with no requests — shutting down"
                             );
+                            crate::crash_phase::clear();
                             #[cfg(unix)]
                             let _ = std::fs::remove_file(&engine.cfg.socket_path);
                             std::process::exit(0);
@@ -650,7 +683,21 @@ mod imp {
                 }
             });
         }
+    }
 
+    pub(crate) fn new_engine_for_http(cfg: EngineConfig) -> Arc<Engine> {
+        let engine = Arc::new(Engine {
+            cfg,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            shared_engine: Arc::new(tokio::sync::OnceCell::new()),
+            in_flight: AtomicUsize::new(0),
+            last_request_at: AtomicU64::new(now_unix()),
+        });
+        spawn_background_housekeeping(&engine, false);
+        engine
+    }
+
+    async fn run_socket_accept_loop(engine: Arc<Engine>, socket_path: PathBuf) -> Result<(), String> {
         #[cfg(unix)]
         {
             use tokio::net::UnixListener;
@@ -695,6 +742,98 @@ mod imp {
                 tokio::spawn(handle_conn(engine, connected));
             }
         }
+    }
+
+    pub async fn serve(cfg: EngineConfig) -> Result<(), String> {
+        // Held for the life of the engine so two concurrent auto-spawns don't
+        // both load the ONNX model and fight over the endpoint.
+        let _engine_lock = match acquire_engine_lock(&cfg.socket_path) {
+            EngineLock::Held(lock) => Some(lock),
+            EngineLock::Contended => {
+                tracing::info!("Engine: another instance owns this endpoint — exiting");
+                crate::crash_phase::clear();
+                return Ok(());
+            }
+            EngineLock::Unavailable => None,
+        };
+
+        if engine_is_live(&cfg.socket_path).await {
+            tracing::info!("Engine: another instance is already live — exiting");
+            crate::crash_phase::clear();
+            return Ok(());
+        }
+
+        let socket_path = cfg.socket_path.clone();
+        let engine = Arc::new(Engine {
+            cfg,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            shared_engine: Arc::new(tokio::sync::OnceCell::new()),
+            in_flight: AtomicUsize::new(0),
+            last_request_at: AtomicU64::new(now_unix()),
+        });
+        spawn_background_housekeeping(&engine, true);
+        crate::crash_phase::mark("serving");
+
+        run_socket_accept_loop(engine, socket_path).await
+    }
+
+    /// Run the resident engine over Streamable HTTP (no engine idle-exit;
+    /// workspace RAM eviction via `CODEGRAPH_WORKSPACE_IDLE_SECS` remains active).
+    /// Binds the TCP listener before loading the embedding model so duplicate
+    /// launches exit cleanly on `AddrInUse` and clients can connect immediately.
+    pub async fn serve_http(
+        cfg: EngineConfig,
+        http_cfg: crate::mcp::http::HttpConfig,
+        also_serve_socket: bool,
+    ) -> Result<(), String> {
+        let listener = match tokio::net::TcpListener::bind(&http_cfg.bind_addr).await {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                tracing::info!(
+                    "HTTP engine: {} already in use — another instance is running; exiting",
+                    http_cfg.bind_addr
+                );
+                crate::crash_phase::clear();
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to bind HTTP listener {}: {e}",
+                    http_cfg.bind_addr
+                ));
+            }
+        };
+
+        let socket_path = cfg.socket_path.clone();
+        let engine = new_engine_for_http(cfg);
+        crate::crash_phase::mark("serving");
+
+        let _socket_lock = if also_serve_socket {
+            match acquire_engine_lock(&socket_path) {
+                EngineLock::Held(lock) => {
+                    let eng = Arc::clone(&engine);
+                    let sock = socket_path.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = run_socket_accept_loop(eng, sock).await {
+                            tracing::warn!("Socket listener stopped: {e}");
+                        }
+                    });
+                    Some(lock)
+                }
+                EngineLock::Contended => {
+                    tracing::info!(
+                        "Socket endpoint {} already owned by another engine; serving HTTP only",
+                        socket_path.display()
+                    );
+                    None
+                }
+                EngineLock::Unavailable => None,
+            }
+        } else {
+            None
+        };
+
+        crate::mcp::http::serve_listener(listener, engine, http_cfg).await
     }
 
     /// Spawn a detached engine for `socket_path` using this binary, so the engine
@@ -1526,7 +1665,7 @@ mod imp {
                     seeds: vec![],
                 },
                 registry: Arc::new(Mutex::new(HashMap::new())),
-                shared_engine: None,
+                shared_engine: Arc::new(tokio::sync::OnceCell::new_with(None)),
                 in_flight: AtomicUsize::new(0),
                 last_request_at: AtomicU64::new(1000),
             });
@@ -1565,11 +1704,22 @@ mod imp {
 }
 
 #[cfg(any(unix, windows))]
-pub use imp::{connect, serve};
+pub(crate) use imp::{new_engine_for_http, Engine};
+#[cfg(any(unix, windows))]
+pub use imp::{connect, serve, serve_http};
 
 #[cfg(not(any(unix, windows)))]
 pub async fn serve(_cfg: EngineConfig) -> Result<(), String> {
     Err("the socket engine is not yet supported on this platform".to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub async fn serve_http(
+    _cfg: EngineConfig,
+    _http_cfg: crate::mcp::http::HttpConfig,
+    _also_serve_socket: bool,
+) -> Result<(), String> {
+    Err("the HTTP engine is not yet supported on this platform".to_string())
 }
 
 #[cfg(not(any(unix, windows)))]

@@ -161,6 +161,30 @@ struct Args {
     #[arg(long)]
     socket: Option<PathBuf>,
 
+    /// Serve MCP over Streamable HTTP on the given loopback address (default:
+    /// `127.0.0.1:47891` when passed without a value). Runs without engine
+    /// idle-exit (workspace RAM eviction via `CODEGRAPH_WORKSPACE_IDLE_SECS`
+    /// remains active). May be combined with `--serve` to share one engine
+    /// across both HTTP and IPC socket/pipe clients.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "127.0.0.1:47891",
+        value_name = "ADDR"
+    )]
+    http: Option<String>,
+
+    /// Optional Bearer token required on `/mcp` in `--http` mode.
+    /// Also reads `CODEGRAPH_HTTP_TOKEN` env var.
+    #[arg(long)]
+    http_token: Option<String>,
+
+    /// Path to a file containing the Bearer token for `--http` mode (preferred
+    /// over `--http-token` so the secret does not appear in process listings).
+    /// Also reads `CODEGRAPH_HTTP_TOKEN_FILE` env var.
+    #[arg(long)]
+    http_token_file: Option<PathBuf>,
+
     /// Most threads the engine computes on: the embedding model's thread
     /// pool, the pool tokenizing for it, and the async runtime's workers.
     /// 0 or unset means half the logical CPUs. Also read from
@@ -203,6 +227,39 @@ impl Args {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
+    }
+
+    fn resolved_http_token(&self) -> Result<Option<String>, String> {
+        if let Some(tok) = self
+            .http_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(tok.to_string()));
+        }
+        if let Ok(tok) = std::env::var("CODEGRAPH_HTTP_TOKEN") {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+        let file_path = self.http_token_file.clone().or_else(|| {
+            std::env::var_os("CODEGRAPH_HTTP_TOKEN_FILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        if let Some(path) = file_path {
+            let raw = std::fs::read_to_string(&path).map_err(|e| {
+                format!("Failed to read HTTP token file {}: {e}", path.display())
+            })?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(format!("HTTP token file {} is empty", path.display()));
+            }
+            return Ok(Some(trimmed.to_string()));
+        }
+        Ok(None)
     }
 }
 
@@ -459,11 +516,6 @@ fn main() {
 async fn run(args: Args, budget: ThreadBudget) {
     let compute_threads = budget.compute;
     install_crash_handlers();
-    codegraph_server::crash_phase::mark("startup");
-    // Clean up after processes that were killed before they could clear their
-    // own marker, which is every engine a client force-kills. Runs after our
-    // own mark so this process's marker is never a candidate.
-    codegraph_server::crash_phase::sweep_orphans();
 
     if args.info {
         codegraph_server::metadata::print_metadata();
@@ -488,8 +540,9 @@ async fn run(args: Args, budget: ThreadBudget) {
     tracing::info!("Compute threads: {compute_threads}");
 
     // Thin MCP client (Model B): relay this process's stdio to a running engine.
-    // No indexing, no model. Handled before the global signal hook; it exits
-    // when the agent closes stdin or the engine drops the connection.
+    // No indexing, no model, and no crash_phase breadcrumbs needed. Handled before
+    // the global signal hook; it exits when the agent closes stdin or the engine
+    // drops the connection.
     if args.connect {
         let sock = args.socket.clone().unwrap_or_else(default_socket_path);
         let explicit_workspace = !args.workspace.is_empty();
@@ -511,6 +564,11 @@ async fn run(args: Args, budget: ThreadBudget) {
         }
         return;
     }
+
+    // Record startup phase and sweep orphaned markers only for compute/engine
+    // processes (never for `--info` or thin `--connect` relays).
+    codegraph_server::crash_phase::mark("startup");
+    codegraph_server::crash_phase::sweep_orphans();
 
     // Rayon's global pool spawns its workers as soon as it is built, so it is
     // built here - after every path that does no compute work has returned.
@@ -546,8 +604,10 @@ async fn run(args: Args, budget: ThreadBudget) {
         };
         if let Err(e) = codegraph_server::daemon::run(config).await {
             eprintln!("daemon error: {e}");
+            codegraph_server::crash_phase::clear();
             std::process::exit(1);
         }
+        codegraph_server::crash_phase::clear();
         return;
     }
 
@@ -594,9 +654,59 @@ async fn run(args: Args, budget: ThreadBudget) {
             }
             Err(e) => {
                 eprintln!("Tool '{tool_name}' failed: {e}");
+                codegraph_server::crash_phase::clear();
                 std::process::exit(1);
             }
         }
+        codegraph_server::crash_phase::clear();
+        return;
+    }
+
+    // Resident Streamable HTTP engine (optional combined `--serve` socket).
+    if let Some(http_addr) = args.http.clone() {
+        let bearer_token = match args.resolved_http_token() {
+            Ok(tok) => tok,
+            Err(e) => {
+                eprintln!("{e}");
+                codegraph_server::crash_phase::clear();
+                std::process::exit(2);
+            }
+        };
+        let embedding_model = codegraph_memory::EmbeddingBackend::parse(&args.embedding_model);
+        let cfg = codegraph_server::mcp::engine::EngineConfig {
+            socket_path: args.socket.clone().unwrap_or_else(default_socket_path),
+            embedding_model,
+            exclude_dirs: args.exclude.clone(),
+            max_files: args.max_files,
+            full_body_embedding: args.full_body_embedding,
+            split_identifiers: args.split_identifiers,
+            graph_only: args.graph_only,
+            seeds: args.workspace.clone(),
+        };
+        let default_profile = args
+            .resolved_profile()
+            .as_deref()
+            .map(codegraph_server::mcp::tools::ToolProfile::from_str_or_all);
+        let allow_list = args.resolved_allow_tools();
+        let default_allow_tools = if allow_list.is_empty() {
+            None
+        } else {
+            Some(allow_list.into_iter().collect())
+        };
+        let http_cfg = codegraph_server::mcp::http::HttpConfig {
+            bind_addr: http_addr,
+            bearer_token,
+            default_profile,
+            default_allow_tools,
+        };
+        if let Err(e) =
+            codegraph_server::mcp::engine::serve_http(cfg, http_cfg, args.serve).await
+        {
+            eprintln!("HTTP engine error: {e}");
+            codegraph_server::crash_phase::clear();
+            std::process::exit(1);
+        }
+        codegraph_server::crash_phase::clear();
         return;
     }
 
@@ -615,8 +725,10 @@ async fn run(args: Args, budget: ThreadBudget) {
         };
         if let Err(e) = codegraph_server::mcp::engine::serve(cfg).await {
             eprintln!("engine error: {e}");
+            codegraph_server::crash_phase::clear();
             std::process::exit(1);
         }
+        codegraph_server::crash_phase::clear();
         return;
     }
 
@@ -882,6 +994,42 @@ mod engine_args_tests {
         assert!(!got.iter().any(|a| a == "--allow-tools" || a.contains("codegraph_symbol_search")));
         // And graph-only is not forced on when the client did not ask for it.
         assert!(!got.iter().any(|a| a == "--graph-only"));
+    }
+
+    #[test]
+    fn http_flags_parse_and_read_token_file() {
+        let bare = Args::try_parse_from(["codegraph-server", "--http"]).unwrap();
+        assert_eq!(bare.http.as_deref(), Some("127.0.0.1:47891"));
+
+        let custom = Args::try_parse_from([
+            "codegraph-server",
+            "--http",
+            "127.0.0.1:9999",
+            "--http-token",
+            "direct-tok",
+        ])
+        .unwrap();
+        assert_eq!(custom.http.as_deref(), Some("127.0.0.1:9999"));
+        assert_eq!(custom.resolved_http_token().unwrap().as_deref(), Some("direct-tok"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tok_path = tmp.path().join("token.txt");
+        std::fs::write(&tok_path, "  file-secret-token \r\n").unwrap();
+        let from_file = Args::try_parse_from([
+            "codegraph-server",
+            "--http",
+            "--http-token-file",
+            tok_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(
+            from_file.resolved_http_token().unwrap().as_deref(),
+            Some("file-secret-token")
+        );
+
+        // HTTP flags are never forwarded to auto-spawned `--serve` engines.
+        let got = forwarded(&["--connect", "--http", "127.0.0.1:9999", "--http-token", "x"]);
+        assert!(!got.iter().any(|a| a.starts_with("--http")));
     }
 }
 
