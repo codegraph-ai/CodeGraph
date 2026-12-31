@@ -1614,6 +1614,9 @@ impl McpServer {
                 Ok(Some(request)) => {
                     // JSON-RPC 2.0: notifications have no id and must not receive a response
                     let is_notification = request.id.is_none();
+                    if request.method == "tools/call" {
+                        tool_call_count += 1;
+                    }
                     let response = self.handle_request(request).await;
                     if !is_notification {
                         transport.write_response(&response).await?;
