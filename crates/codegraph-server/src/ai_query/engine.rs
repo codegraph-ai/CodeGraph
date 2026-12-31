@@ -610,6 +610,11 @@ impl QueryEngine {
         *self.vector_engine.write().await = Some(engine);
     }
 
+    /// Returns whether a vector engine is currently attached.
+    pub async fn has_vector_engine(&self) -> bool {
+        self.vector_engine.read().await.is_some()
+    }
+
     /// Take the whole-workspace embedding turn, waiting for a pass already
     /// running (see the `workspace_embed` field).
     ///
@@ -4789,5 +4794,42 @@ mod tests {
         let without = QueryEngine::build_embed_text(&node, 0, "getUserById", false, false, &graph);
         assert!(without.starts_with("getUserById"), "got: {without}");
         assert!(!without.contains("get user by id"));
+    }
+
+    fn write_synthetic_static_model(dir: &std::path::Path) {
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"normalize":true,"hidden_dim":4}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"WhitespaceSplit"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"<unk>":0,"hello":1},"unk_token":"<unk>"}}"#,
+        )
+        .unwrap();
+
+        let header = br#"{"embeddings":{"dtype":"F32","shape":[2,4],"data_offsets":[0,32]}}"#;
+        let weights: [f32; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut safetensors = Vec::with_capacity(8 + header.len() + 32);
+        safetensors.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        safetensors.extend_from_slice(header);
+        for value in weights {
+            safetensors.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(dir.join("model.safetensors"), safetensors).unwrap();
+    }
+
+    #[tokio::test]
+    async fn has_vector_engine_tracks_attachment() {
+        let (engine, _) = create_test_engine().await;
+        assert!(!engine.has_vector_engine().await);
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_synthetic_static_model(tmp.path());
+        let vec_engine = Arc::new(
+            VectorEngine::with_static_model(tmp.path()).expect("load synthetic static model"),
+        );
+        engine.set_vector_engine(vec_engine).await;
+        assert!(engine.has_vector_engine().await);
     }
 }

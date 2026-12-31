@@ -6,6 +6,7 @@
 use crate::ai_query::QueryEngine;
 use crate::embed_queue::EmbedQueue;
 use crate::index::SymbolIndex;
+use crate::indexer::WorkspaceFilter;
 use crate::memory::MemoryManager;
 use crate::parser_registry::ParserRegistry;
 use codegraph::CodeGraph;
@@ -24,10 +25,12 @@ const DEFAULT_DEBOUNCE_MS: u64 = 300;
 /// File system watcher that triggers re-parsing on changes.
 pub struct FileWatcher {
     _watcher: RecommendedWatcher,
+    filter: Arc<RwLock<WorkspaceFilter>>,
 }
 
 impl FileWatcher {
     /// Create a new file watcher with debouncing.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         graph: Arc<RwLock<CodeGraph>>,
         parsers: Arc<ParserRegistry>,
@@ -36,6 +39,7 @@ impl FileWatcher {
         symbol_index: Arc<SymbolIndex>,
         query_engine: Arc<QueryEngine>,
         embed_queue: EmbedQueue,
+        filter: Arc<RwLock<WorkspaceFilter>>,
     ) -> Result<Self, notify::Error> {
         let (tx, mut rx) = mpsc::channel::<Event>(100);
 
@@ -57,6 +61,7 @@ impl FileWatcher {
         let symbol_index_clone = Arc::clone(&symbol_index);
         let query_engine_clone = Arc::clone(&query_engine);
         let embed_queue_clone = embed_queue.clone();
+        let filter_clone = Arc::clone(&filter);
 
         tokio::spawn(async move {
             let debounce_duration = Duration::from_millis(DEFAULT_DEBOUNCE_MS);
@@ -105,6 +110,7 @@ impl FileWatcher {
                                 &symbol_index_clone,
                                 &query_engine_clone,
                                 &embed_queue_clone,
+                                &filter_clone,
                                 event,
                             )
                             .await;
@@ -114,7 +120,17 @@ impl FileWatcher {
             }
         });
 
-        Ok(Self { _watcher: watcher })
+        Ok(Self {
+            _watcher: watcher,
+            filter,
+        })
+    }
+
+    /// Shared handle to the active workspace filter so callers can refresh
+    /// exclusions when workspace folders or LSP settings change without
+    /// restarting the underlying OS watcher.
+    pub fn filter(&self) -> Arc<RwLock<WorkspaceFilter>> {
+        Arc::clone(&self.filter)
     }
 
     /// Start watching a directory.
@@ -127,6 +143,19 @@ impl FileWatcher {
         self._watcher.unwatch(path)
     }
 
+    /// Resolve an event path through the active workspace filter.
+    ///
+    /// Returns `Some(indexed_path)` when admitted (mirroring the indexer's
+    /// exclusion rules, depth limit, and size limit for existing files),
+    /// translated to the spelling recorded during indexing.
+    async fn filter_path(filter: &Arc<RwLock<WorkspaceFilter>>, path: &Path) -> Option<PathBuf> {
+        let guard = filter.read().await;
+        if !guard.admits(path) {
+            return None;
+        }
+        Some(guard.indexed_form(path))
+    }
+
     /// Handle a file system event.
     #[allow(clippy::too_many_arguments)]
     async fn handle_event(
@@ -137,15 +166,21 @@ impl FileWatcher {
         symbol_index: &Arc<SymbolIndex>,
         query_engine: &Arc<QueryEngine>,
         embed_queue: &EmbedQueue,
+        filter: &Arc<RwLock<WorkspaceFilter>>,
         event: Event,
     ) {
         match event.kind {
             EventKind::Create(_) | EventKind::Modify(_) => {
                 for path in event.paths {
-                    // Skip non-parseable files
-                    if !parsers.can_parse(&path) {
+                    // Skip directories and non-parseable files
+                    if path.is_dir() || !parsers.can_parse(&path) {
                         continue;
                     }
+
+                    let Some(indexed_path) = Self::filter_path(filter, &path).await else {
+                        tracing::trace!("Skipping excluded path: {}", path.display());
+                        continue;
+                    };
 
                     if let Err(e) = Self::handle_file_change(
                         graph,
@@ -154,40 +189,45 @@ impl FileWatcher {
                         symbol_index,
                         query_engine,
                         embed_queue,
-                        &path,
+                        &indexed_path,
                     )
                     .await
                     {
                         client
                             .log_message(
                                 MessageType::WARNING,
-                                format!("Error processing {}: {}", path.display(), e),
+                                format!("Error processing {}: {}", indexed_path.display(), e),
                             )
                             .await;
                     } else {
-                        tracing::debug!("Re-indexed: {}", path.display());
+                        tracing::debug!("Re-indexed: {}", indexed_path.display());
                     }
                 }
             }
             EventKind::Remove(_) => {
                 for path in event.paths {
+                    let Some(indexed_path) = Self::filter_path(filter, &path).await else {
+                        tracing::trace!("Skipping excluded removed path: {}", path.display());
+                        continue;
+                    };
+
                     if let Err(e) = Self::handle_file_remove(
                         graph,
                         memory_manager,
                         symbol_index,
                         embed_queue,
-                        &path,
+                        &indexed_path,
                     )
                     .await
                     {
                         client
                             .log_message(
                                 MessageType::WARNING,
-                                format!("Error removing {}: {}", path.display(), e),
+                                format!("Error removing {}: {}", indexed_path.display(), e),
                             )
                             .await;
                     } else {
-                        tracing::debug!("Removed from index: {}", path.display());
+                        tracing::debug!("Removed from index: {}", indexed_path.display());
                     }
                 }
             }
@@ -1917,5 +1957,55 @@ void helper_func(int x) {
             let helper = by_qualified_name(&graph, "helper");
             assert!(has_calls_edge(&graph, template, helper));
         }
+    }
+
+    #[tokio::test]
+    async fn test_filter_path_skips_excluded_and_honors_codegraphignore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::write(root.join(".codegraphignore"), "worktrees/\ndata/**\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::create_dir_all(root.join("worktrees/feat")).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+
+        let src_file = root.join("src/main.rs");
+        let dist_file = root.join("dist/bundle.js");
+        let wt_file = root.join("worktrees/feat/lib.rs");
+        let data_file = root.join("data/gen.py");
+        std::fs::write(&src_file, "fn main() {}\n").unwrap();
+        std::fs::write(&dist_file, "console.log(1);\n").unwrap();
+        std::fs::write(&wt_file, "fn wt() {}\n").unwrap();
+        std::fs::write(&data_file, "x = 1\n").unwrap();
+
+        let config = crate::indexer::IndexConfig::default();
+        let filter = Arc::new(RwLock::new(WorkspaceFilter::new(
+            std::slice::from_ref(&root),
+            &config,
+        )));
+
+        assert_eq!(
+            FileWatcher::filter_path(&filter, &src_file).await,
+            Some(src_file)
+        );
+        assert!(FileWatcher::filter_path(&filter, &dist_file)
+            .await
+            .is_none());
+        assert!(FileWatcher::filter_path(&filter, &wt_file).await.is_none());
+        assert!(FileWatcher::filter_path(&filter, &data_file)
+            .await
+            .is_none());
+
+        // Deleted files still pass when under an admitted path, and stay
+        // rejected when under an excluded directory.
+        let deleted_src = root.join("src/deleted.rs");
+        let deleted_wt = root.join("worktrees/feat/deleted.rs");
+        assert_eq!(
+            FileWatcher::filter_path(&filter, &deleted_src).await,
+            Some(deleted_src)
+        );
+        assert!(FileWatcher::filter_path(&filter, &deleted_wt)
+            .await
+            .is_none());
     }
 }
