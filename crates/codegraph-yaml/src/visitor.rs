@@ -78,12 +78,19 @@ impl<'a> YamlVisitor<'a> {
             key_text.clone()
         };
 
+        let end_pos = node.end_position();
+        let line_end = if end_pos.column == 0 && end_pos.row > node.start_position().row {
+            end_pos.row
+        } else {
+            end_pos.row + 1
+        };
+
         let func = FunctionEntity {
             name: key_text,
             signature,
             visibility: "public".to_string(),
             line_start: node.start_position().row + 1,
-            line_end: node.end_position().row + 1,
+            line_end,
             is_async: false,
             is_test: false,
             is_static: false,
@@ -127,5 +134,17 @@ mod tests {
         assert_eq!(visitor.functions.len(), 2);
         assert_eq!(visitor.functions[0].name, "apiVersion");
         assert_eq!(visitor.functions[1].name, "kind");
+        assert_eq!(visitor.functions[1].line_end, 2);
+    }
+
+    #[test]
+    fn test_visitor_multiline_trailing_newline_line_end() {
+        let source = b"top:\n  a: 1\n  b: 2\n";
+        let visitor = parse_and_visit(source);
+
+        assert_eq!(visitor.functions.len(), 1);
+        assert_eq!(visitor.functions[0].name, "top");
+        assert_eq!(visitor.functions[0].line_start, 1);
+        assert_eq!(visitor.functions[0].line_end, 3);
     }
 }
