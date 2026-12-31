@@ -4327,7 +4327,13 @@ impl McpServer {
 
                 // ── Step 1: git diff --name-only for file list ──
                 let name_output = tokio::process::Command::new("git")
-                    .args(["diff", "--name-only", &format!("{}...HEAD", base)])
+                    .args([
+                        "-c",
+                        "core.quotepath=false",
+                        "diff",
+                        "--name-only",
+                        &format!("{}...HEAD", base),
+                    ])
                     .current_dir(&workspace_root)
                     .output()
                     .await
@@ -4355,17 +4361,18 @@ impl McpServer {
 
                 let changed_abs: Vec<String> = changed_rel
                     .iter()
-                    .map(|l| {
-                        std::path::Path::new(&workspace_root)
-                            .join(l)
-                            .to_string_lossy()
-                            .to_string()
-                    })
+                    .map(|l| join_and_normalize_pr_path(&workspace_root, l))
                     .collect();
 
                 // ── Step 2: git diff --stat for line counts ──
                 let stat_output = tokio::process::Command::new("git")
-                    .args(["diff", "--numstat", &format!("{}...HEAD", base)])
+                    .args([
+                        "-c",
+                        "core.quotepath=false",
+                        "diff",
+                        "--numstat",
+                        &format!("{}...HEAD", base),
+                    ])
                     .current_dir(&workspace_root)
                     .output()
                     .await
@@ -4384,91 +4391,100 @@ impl McpServer {
 
                 // ── Step 3: git diff with function context for change classification ──
                 let diff_full = tokio::process::Command::new("git")
-                    .args(["diff", "-U0", "--no-color", &format!("{}...HEAD", base)])
+                    .args([
+                        "-c",
+                        "core.quotepath=false",
+                        "diff",
+                        "-U0",
+                        "--no-color",
+                        &format!("{}...HEAD", base),
+                    ])
                     .current_dir(&workspace_root)
                     .output()
                     .await
                     .ok();
 
                 // Parse diff hunks to find which line ranges changed per file
-                let mut file_changed_lines: std::collections::HashMap<String, Vec<(u32, u32)>> =
+                let mut file_changed_lines: std::collections::HashMap<String, Vec<HunkRange>> =
                     std::collections::HashMap::new();
                 if let Some(out) = &diff_full {
                     let diff_text = String::from_utf8_lossy(&out.stdout);
                     let mut current_file: Option<String> = None;
                     for line in diff_text.lines() {
-                        if line.starts_with("+++ b/") {
-                            let rel = &line[6..];
-                            current_file = Some(
-                                std::path::Path::new(&workspace_root)
-                                    .join(rel)
-                                    .to_string_lossy()
-                                    .to_string(),
-                            );
-                        } else if line.starts_with("@@ ") {
-                            // Parse @@ -old,count +new,count @@
+                        if let Some(rel) = line.strip_prefix("+++ b/") {
+                            current_file = Some(join_and_normalize_pr_path(&workspace_root, rel));
+                        } else if let Some(hunk) = parse_hunk_new_range(line) {
                             if let Some(ref f) = current_file {
-                                if let Some(plus) = line.find('+') {
-                                    let after = &line[plus + 1..];
-                                    let end = after.find(' ').unwrap_or(after.len());
-                                    let range = &after[..end];
-                                    let parts: Vec<&str> = range.split(',').collect();
-                                    let start: u32 = parts[0].parse().unwrap_or(0);
-                                    let count: u32 =
-                                        parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
-                                    file_changed_lines
-                                        .entry(f.clone())
-                                        .or_default()
-                                        .push((start, start + count));
-                                }
+                                file_changed_lines.entry(f.clone()).or_default().push(hunk);
                             }
                         }
                     }
                 }
 
-                // ── Step 4: graph analysis per changed function ──
+                // ── Step 4: graph analysis per changed symbol ──
                 let graph = self.backend.graph.read().await;
                 let mut file_impacts = Vec::new();
                 let mut all_callers = Vec::new();
                 let mut all_tests = Vec::new();
                 let mut untested_functions = Vec::new();
                 let mut total_direct = 0usize;
-                // Callers of signature-changed functions — the ones that can
+                // Callers of signature-changed symbols — the ones that can
                 // actually break. Body-only changes don't break callers, so
                 // they shouldn't drive the risk level or blast radius.
                 let mut breaking_callers = 0usize;
                 let mut all_affected_files = std::collections::HashSet::new();
                 let mut func_details = Vec::new();
 
-                for (idx, file) in changed_abs.iter().enumerate() {
-                    let file_nodes: Vec<(codegraph::NodeId, String, u32, u32)> = graph
-                        .iter_nodes()
-                        .filter(|(_, n)| {
-                            n.node_type == codegraph::NodeType::Function
-                                && n.properties
-                                    .get_string("path")
-                                    .map_or(false, |p| p == file.as_str())
-                        })
-                        .map(|(id, n)| {
+                let changed_index: std::collections::HashMap<&str, usize> = changed_abs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, f)| (f.as_str(), idx))
+                    .collect();
+                let mut nodes_by_file: Vec<
+                    Vec<(
+                        codegraph::NodeId,
+                        codegraph::NodeType,
+                        String,
+                        u32,
+                        u32,
+                        Option<String>,
+                    )>,
+                > = vec![Vec::new(); changed_abs.len()];
+                for (id, n) in graph.iter_nodes() {
+                    if !is_trackable_pr_node(n.node_type) {
+                        continue;
+                    }
+                    if let Some(raw_path) = n.properties.get_string("path") {
+                        let norm_path = normalize_pr_path(raw_path);
+                        if let Some(&idx) = changed_index.get(norm_path.as_str()) {
                             let name = crate::domain::node_props::name(n).to_string();
                             let ls = crate::domain::node_props::line_start(n);
                             let le = crate::domain::node_props::line_end(n);
-                            (id, name, ls, le)
-                        })
-                        .collect();
+                            let sig = n.properties.get_string("signature").map(str::to_string);
+                            nodes_by_file[idx].push((id, n.node_type, name, ls, le, sig));
+                        }
+                    }
+                }
 
+                for (idx, file) in changed_abs.iter().enumerate() {
+                    let file_nodes = &nodes_by_file[idx];
                     let changed_ranges = file_changed_lines.get(file);
                     let mut changed_func_names: Vec<&str> = Vec::new();
 
-                    for (node_id, func_name, line_start, line_end) in &file_nodes {
+                    for (node_id, node_type, func_name, line_start, line_end, signature) in
+                        file_nodes
+                    {
+                        let effective_end = (*line_end).max(*line_start);
+                        let sig_end =
+                            signature_span_end(*line_start, effective_end, signature.as_deref());
                         // #85: Classify change type based on diff hunks
                         let change_type = if let Some(ranges) = changed_ranges {
                             let func_touched = ranges
                                 .iter()
-                                .any(|(s, e)| *s <= *line_end && *e >= *line_start);
+                                .any(|&h| hunk_touches_range(h, *line_start, effective_end));
                             let sig_line_touched = ranges
                                 .iter()
-                                .any(|(s, e)| *s <= *line_start && *e >= *line_start);
+                                .any(|&h| hunk_touches_range(h, *line_start, sig_end));
                             if !func_touched {
                                 "unchanged"
                             } else if sig_line_touched {
@@ -4485,21 +4501,27 @@ impl McpServer {
                         }
                         changed_func_names.push(func_name.as_str());
 
-                        // Collect callers. Only genuine call edges: a raw
-                        // incoming-neighbor scan also returns the containing
-                        // file/class `Contains` edge, which would report the
-                        // declaring file as a breaking caller of every function.
-                        // Same filter as the CodeLens handler, so PR-review and
-                        // CodeLens agree on the count as well as on what a test
-                        // caller is.
+                        // Collect direct callers (depth 1) and indirect test/exercising
+                        // callers (up to depth 3) over call-like incoming edges.
+                        // Traversing `&graph` directly avoids re-acquiring the graph
+                        // lock via `QueryEngine::get_callers` while holding the read
+                        // guard and also covers Invokes/Instantiates/RuntimeCalls.
                         let mut caller_count = 0u32;
                         let mut has_test_caller = false;
-                        if let Ok(neighbors) = graph.get_neighbors_by_edge_type(
-                            *node_id,
-                            codegraph::Direction::Incoming,
-                            codegraph::EdgeType::Calls,
-                        ) {
-                            for caller_id in neighbors {
+                        let mut visited = HashSet::new();
+                        let mut queue = std::collections::VecDeque::new();
+                        visited.insert(*node_id);
+                        queue.push_back((*node_id, 0u32));
+
+                        while let Some((current_id, depth)) = queue.pop_front() {
+                            if depth >= 3 {
+                                continue;
+                            }
+                            let next_depth = depth + 1;
+                            for caller_id in incoming_call_neighbors(&graph, current_id) {
+                                if !visited.insert(caller_id) {
+                                    continue;
+                                }
                                 if let Ok(caller) = graph.get_node(caller_id) {
                                     let cname = crate::domain::node_props::name(caller);
                                     let cfile = caller.properties.get_string("path").unwrap_or("");
@@ -4507,13 +4529,10 @@ impl McpServer {
                                     // heuristics) so PR-review and CodeLens agree on what a test
                                     // caller is.
                                     let is_test = crate::domain::node_props::is_test_like(caller);
-                                    // Callers under examples/ (and doctests) exercise the
-                                    // function at runtime — count them as coverage, not as
-                                    // breakable production callers. This is what covers code
-                                    // driven only by eval/example harnesses.
-                                    let is_exercising = !is_test
-                                        && (cfile.contains("/examples/")
-                                            || cfile.contains("/benches/"));
+                                    // Callers under examples/ or benches/ (and doctests) exercise
+                                    // the symbol at runtime — count them as coverage, not as
+                                    // breakable production callers.
+                                    let is_exercising = !is_test && is_exercising_path(cfile);
 
                                     if is_test || is_exercising {
                                         has_test_caller = true;
@@ -4521,13 +4540,18 @@ impl McpServer {
                                             "test": cname, "file": cfile, "covers": func_name,
                                         }));
                                     } else {
-                                        all_affected_files.insert(cfile.to_string());
-                                        caller_count += 1;
-                                        if !compact {
-                                            all_callers.push(serde_json::json!({
-                                                "caller": cname, "file": cfile,
-                                                "calls": func_name, "breaking": change_type == "signature_changed",
-                                            }));
+                                        if next_depth == 1 {
+                                            all_affected_files.insert(cfile.to_string());
+                                            caller_count += 1;
+                                            if !compact {
+                                                all_callers.push(serde_json::json!({
+                                                    "caller": cname, "file": cfile,
+                                                    "calls": func_name, "breaking": change_type == "signature_changed",
+                                                }));
+                                            }
+                                        }
+                                        if next_depth < 3 {
+                                            queue.push_back((caller_id, next_depth));
                                         }
                                     }
                                 }
@@ -4539,17 +4563,18 @@ impl McpServer {
                         }
 
                         // #87: Test gap — function has no test callers.
-                        // Skip functions that ARE tests (they don't need
-                        // their own coverage) and trivial getters/setters.
+                        // Only flag Function nodes (types/structs/variables are still
+                        // checked for callers without distorting test-gap risk), and
+                        // skip functions that ARE tests.
                         let fn_is_test = graph
                             .get_node(*node_id)
                             .ok()
-                            .is_some_and(|n| crate::domain::node_props::is_test(n))
-                            || func_name.to_lowercase().starts_with("test_")
-                            || func_name.to_lowercase().contains("_test")
-                            || changed_rel[idx].contains("/tests/")
-                            || changed_rel[idx].contains("_test.");
-                        if !has_test_caller && !fn_is_test {
+                            .is_some_and(crate::domain::node_props::is_test_like)
+                            || is_test_rel_path(&changed_rel[idx]);
+                        if *node_type == codegraph::NodeType::Function
+                            && !has_test_caller
+                            && !fn_is_test
+                        {
                             untested_functions.push(serde_json::json!({
                                 "function": func_name,
                                 "file": &changed_rel[idx],
@@ -4589,14 +4614,9 @@ impl McpServer {
                     }));
                 }
 
-                // Dedup tests
-                let unique_tests: Vec<_> = {
-                    let mut seen = std::collections::HashSet::new();
-                    all_tests
-                        .into_iter()
-                        .filter(|t| seen.insert(t["test"].as_str().unwrap_or("").to_string()))
-                        .collect()
-                };
+                // Dedup tests by (normalized path, name) so identically named tests
+                // in different files are preserved.
+                let unique_tests = dedup_tests_by_path_and_name(all_tests);
 
                 // Dedup test gaps by (function, file) — incremental indexing
                 // can leave duplicate function nodes in the graph.
@@ -4619,17 +4639,7 @@ impl McpServer {
                 let affected_modules: Vec<String> = {
                     let mut mods: Vec<String> = all_affected_files
                         .iter()
-                        .filter_map(|f| std::path::Path::new(f).parent())
-                        .map(|p| {
-                            let s = p.to_string_lossy().to_string();
-                            s.rsplit('/')
-                                .take(3)
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .rev()
-                                .collect::<Vec<_>>()
-                                .join("/")
-                        })
+                        .filter_map(|f| affected_module_from_path(f))
                         .collect::<std::collections::HashSet<_>>()
                         .into_iter()
                         .collect();
@@ -5318,6 +5328,245 @@ fn parse_node_id(s: &str) -> Option<codegraph::NodeId> {
     s.parse::<codegraph::NodeId>().ok()
 }
 
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/')
+}
+
+fn normalize_pr_path(path: &str) -> String {
+    let mut s = path.trim().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    while let Some(rest) = s.strip_prefix("./") {
+        if rest.is_empty() {
+            break;
+        }
+        s = rest.to_string();
+    }
+    let is_unc = s.starts_with("//");
+    let rest = if is_unc {
+        s.trim_start_matches('/')
+    } else {
+        s.as_str()
+    };
+    let mut collapsed = String::with_capacity(s.len());
+    if is_unc {
+        collapsed.push_str("//");
+    }
+    let mut prev_slash = false;
+    for ch in rest.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    while collapsed.ends_with('/') {
+        if collapsed == "/" {
+            break;
+        }
+        let bytes = collapsed.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        collapsed.pop();
+    }
+    if cfg!(windows) || has_windows_drive_prefix(&collapsed) {
+        collapsed.make_ascii_lowercase();
+    }
+    collapsed
+}
+
+fn join_and_normalize_pr_path(workspace_root: &str, rel_path: &str) -> String {
+    let rel = rel_path.trim().replace('\\', "/");
+    let rel = rel.strip_prefix("./").unwrap_or(&rel);
+    let joined = std::path::Path::new(workspace_root)
+        .join(rel)
+        .to_string_lossy()
+        .to_string();
+    normalize_pr_path(&joined)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HunkRange {
+    start: u32,
+    end: u32,
+    is_deletion: bool,
+}
+
+fn parse_hunk_new_range(line: &str) -> Option<HunkRange> {
+    if !line.starts_with("@@ ") {
+        return None;
+    }
+    let plus = line.find(" +")?;
+    let after = &line[plus + 2..];
+    let end = after.find(' ').unwrap_or(after.len());
+    let range = &after[..end];
+    let mut parts = range.split(',');
+    let start: u32 = parts.next()?.parse().ok()?;
+    let count: u32 = match parts.next() {
+        Some(s) => s.parse().ok()?,
+        None => 1,
+    };
+    if count == 0 {
+        Some(HunkRange {
+            start,
+            end: start,
+            is_deletion: true,
+        })
+    } else {
+        Some(HunkRange {
+            start,
+            end: start.saturating_add(count.saturating_sub(1)),
+            is_deletion: false,
+        })
+    }
+}
+
+fn hunk_touches_range(hunk: HunkRange, span_start: u32, span_end: u32) -> bool {
+    if hunk.is_deletion {
+        hunk.start >= span_start && hunk.start < span_end
+    } else {
+        hunk.start <= span_end && hunk.end >= span_start
+    }
+}
+
+fn is_trackable_pr_node(node_type: codegraph::NodeType) -> bool {
+    matches!(
+        node_type,
+        codegraph::NodeType::Function
+            | codegraph::NodeType::Class
+            | codegraph::NodeType::Type
+            | codegraph::NodeType::Interface
+            | codegraph::NodeType::Variable
+    )
+}
+
+fn signature_span_end(line_start: u32, line_end: u32, signature: Option<&str>) -> u32 {
+    let effective_end = line_end.max(line_start);
+    if let Some(sig) = signature {
+        let trimmed = sig.trim();
+        if !trimmed.is_empty() {
+            let sig_lines = trimmed.lines().count() as u32;
+            if sig_lines > 1 {
+                return line_start.saturating_add(sig_lines - 1).min(effective_end);
+            }
+            if trimmed.ends_with('{')
+                || trimmed.ends_with('}')
+                || trimmed.ends_with(';')
+                || trimmed.ends_with(':')
+            {
+                return line_start;
+            }
+        }
+    }
+    line_start.saturating_add(3).min(effective_end)
+}
+
+fn has_dir_segment(path: &str, dir: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let cmp = if cfg!(windows) || has_windows_drive_prefix(&norm) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    };
+    let dir_cmp = dir.to_ascii_lowercase();
+    let prefix = format!("{dir_cmp}/");
+    let infix = format!("/{dir_cmp}/");
+    cmp.starts_with(&prefix) || cmp.contains(&infix)
+}
+
+fn is_exercising_path(path: &str) -> bool {
+    has_dir_segment(path, "examples") || has_dir_segment(path, "benches")
+}
+
+fn is_test_rel_path(path: &str) -> bool {
+    if has_dir_segment(path, "tests") {
+        return true;
+    }
+    let norm = path.replace('\\', "/");
+    if norm.starts_with("test_") || norm.contains("/test_") {
+        return true;
+    }
+    let file = norm.rsplit('/').next().unwrap_or("");
+    if ["_test.", ".test.", "_spec.", ".spec."]
+        .iter()
+        .any(|marker| file.contains(marker))
+    {
+        return true;
+    }
+    let stem = file.split('.').next().unwrap_or("");
+    stem.ends_with("Test") || stem.ends_with("Tests")
+}
+
+fn affected_module_from_path(file: &str) -> Option<String> {
+    let mut norm = file.trim().replace('\\', "/");
+    if let Some(rest) = norm.strip_prefix("//?/UNC/") {
+        norm = format!("//{rest}");
+    } else if let Some(rest) = norm.strip_prefix("//?/") {
+        norm = rest.to_string();
+    }
+    let (parent, _) = norm.trim_end_matches('/').rsplit_once('/')?;
+    if parent.is_empty() {
+        return Some("/".to_string());
+    }
+    let segs: Vec<&str> = parent.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return None;
+    }
+    let start = segs.len().saturating_sub(3);
+    Some(segs[start..].join("/"))
+}
+
+const PR_CALL_EDGE_TYPES: [codegraph::EdgeType; 4] = [
+    codegraph::EdgeType::Calls,
+    codegraph::EdgeType::Invokes,
+    codegraph::EdgeType::Instantiates,
+    codegraph::EdgeType::RuntimeCalls,
+];
+
+fn incoming_call_neighbors(
+    graph: &codegraph::CodeGraph,
+    node_id: codegraph::NodeId,
+) -> Vec<codegraph::NodeId> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for edge_type in PR_CALL_EDGE_TYPES {
+        if let Ok(neighbors) =
+            graph.get_neighbors_by_edge_type(node_id, codegraph::Direction::Incoming, edge_type)
+        {
+            for nid in neighbors {
+                if seen.insert(nid) {
+                    out.push(nid);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn dedup_tests_by_path_and_name(tests: Vec<Value>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    tests
+        .into_iter()
+        .filter(|t| {
+            let path = t["file"].as_str().map(normalize_pr_path).unwrap_or_default();
+            let name = t["test"].as_str().unwrap_or("").to_string();
+            seen.insert((path, name))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod quarantine_tests {
     use super::McpBackend;
@@ -5701,5 +5950,170 @@ mod vector_engine_attachment_tests {
         assert_eq!(names.len(), 2);
         assert!(names.contains(&"codegraph_symbol_search"));
         assert!(names.contains(&"codegraph_get_callers"));
+    }
+}
+
+#[cfg(test)]
+mod pr_context_tests {
+    use super::{
+        affected_module_from_path, dedup_tests_by_path_and_name, hunk_touches_range,
+        is_exercising_path, is_test_rel_path, is_trackable_pr_node, join_and_normalize_pr_path,
+        normalize_pr_path, parse_hunk_new_range, signature_span_end, HunkRange,
+    };
+    use codegraph::NodeType;
+    use serde_json::json;
+
+    #[test]
+    fn path_normalization_handles_windows_verbatim_and_slashes() {
+        assert_eq!(
+            normalize_pr_path(r"\\?\C:\Tools\CodeGraph\src\Foo.rs"),
+            "c:/tools/codegraph/src/foo.rs"
+        );
+        assert_eq!(
+            normalize_pr_path(r"C:\Tools\CodeGraph\\src/Foo.rs\"),
+            "c:/tools/codegraph/src/foo.rs"
+        );
+        assert_eq!(
+            join_and_normalize_pr_path(r"\\?\C:\Repo", "src/lib.rs"),
+            "c:/repo/src/lib.rs"
+        );
+        assert_eq!(
+            join_and_normalize_pr_path(".", "./src/lib.rs"),
+            "src/lib.rs"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            normalize_pr_path(r"\\?\UNC\Server\Share\Repo\a.rs"),
+            "//server/share/repo/a.rs"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            normalize_pr_path(r"\\?\UNC\Server\Share\Repo\a.rs"),
+            "//Server/Share/Repo/a.rs"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            normalize_pr_path("/home/User/Repo/src/Foo.rs"),
+            "/home/User/Repo/src/Foo.rs"
+        );
+    }
+
+    #[test]
+    fn hunk_range_math_avoids_off_by_one_and_handles_deletions() {
+        let single = parse_hunk_new_range("@@ -10,1 +10,1 @@").unwrap();
+        assert_eq!(
+            single,
+            HunkRange {
+                start: 10,
+                end: 10,
+                is_deletion: false,
+            }
+        );
+        assert!(hunk_touches_range(single, 10, 10));
+        assert!(!hunk_touches_range(single, 11, 15));
+
+        let omitted = parse_hunk_new_range("@@ -5 +7 @@ fn add(a + b)").unwrap();
+        assert_eq!(
+            omitted,
+            HunkRange {
+                start: 7,
+                end: 7,
+                is_deletion: false,
+            }
+        );
+
+        let multi = parse_hunk_new_range("@@ -1,2 +20,3 @@").unwrap();
+        assert_eq!(
+            multi,
+            HunkRange {
+                start: 20,
+                end: 22,
+                is_deletion: false,
+            }
+        );
+        assert!(hunk_touches_range(multi, 22, 30));
+        assert!(!hunk_touches_range(multi, 23, 30));
+
+        let del = parse_hunk_new_range("@@ -4,3 +3,0 @@").unwrap();
+        assert_eq!(
+            del,
+            HunkRange {
+                start: 3,
+                end: 3,
+                is_deletion: true,
+            }
+        );
+        // Deletion strictly inside 1..=5 matches, while adjacent 1..=3 and 4..=6 do not.
+        assert!(hunk_touches_range(del, 1, 5));
+        assert!(!hunk_touches_range(del, 1, 3));
+        assert!(!hunk_touches_range(del, 4, 6));
+
+        let del_top = parse_hunk_new_range("@@ -1,2 +0,0 @@").unwrap();
+        assert!(!hunk_touches_range(del_top, 1, 5));
+    }
+
+    #[test]
+    fn signature_span_handles_multiline_and_singleline_headers() {
+        assert_eq!(signature_span_end(1, 5, Some("pub fn f(a: i32) {")), 1);
+        assert_eq!(signature_span_end(1, 6, Some("pub fn f(")), 4);
+        assert_eq!(
+            signature_span_end(10, 20, Some("pub fn f(\n    a: i32,\n) -> i32 {")),
+            12
+        );
+        assert_eq!(signature_span_end(10, 12, None), 12);
+    }
+
+    #[test]
+    fn top_level_tests_examples_benches_and_affected_modules() {
+        assert!(is_test_rel_path("tests/integration.rs"));
+        assert!(is_test_rel_path(r"tests\integration.rs"));
+        assert!(is_test_rel_path("crates/a/tests/foo.rs"));
+        assert!(is_test_rel_path(r"C:\repo\TESTS\foo.rs"));
+        assert!(is_test_rel_path("src/foo_test.go"));
+        assert!(!is_test_rel_path("src/contest.rs"));
+        assert!(!is_test_rel_path("my_tests/helper.rs"));
+
+        assert!(is_exercising_path("examples/demo.rs"));
+        assert!(is_exercising_path(r"examples\demo.rs"));
+        assert!(is_exercising_path("benches/perf.rs"));
+        assert!(is_exercising_path(r"C:\repo\benches\perf.rs"));
+        assert!(!is_exercising_path("src/my_examples/demo.rs"));
+
+        assert_eq!(
+            affected_module_from_path(r"C:\repo\crates\server\src\mcp\server.rs").as_deref(),
+            Some("server/src/mcp")
+        );
+        assert_eq!(
+            affected_module_from_path(r"\\?\C:\repo\src\lib.rs").as_deref(),
+            Some("C:/repo/src")
+        );
+        assert_eq!(
+            affected_module_from_path("src/mcp/server.rs").as_deref(),
+            Some("src/mcp")
+        );
+    }
+
+    #[test]
+    fn dedup_tests_preserves_same_name_across_files() {
+        let deduped = dedup_tests_by_path_and_name(vec![
+            json!({"test": "handles_empty", "file": r"C:\repo\tests\a.rs", "covers": "f1"}),
+            json!({"test": "handles_empty", "file": "c:/repo/tests/a.rs", "covers": "f2"}),
+            json!({"test": "handles_empty", "file": r"C:\repo\tests\b.rs", "covers": "f1"}),
+        ]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0]["file"], r"C:\repo\tests\a.rs");
+        assert_eq!(deduped[1]["file"], r"C:\repo\tests\b.rs");
+    }
+
+    #[test]
+    fn trackable_pr_node_types_match_expected_variants() {
+        assert!(is_trackable_pr_node(NodeType::Function));
+        assert!(is_trackable_pr_node(NodeType::Class));
+        assert!(is_trackable_pr_node(NodeType::Type));
+        assert!(is_trackable_pr_node(NodeType::Interface));
+        assert!(is_trackable_pr_node(NodeType::Variable));
+        assert!(!is_trackable_pr_node(NodeType::CodeFile));
+        assert!(!is_trackable_pr_node(NodeType::Module));
+        assert!(!is_trackable_pr_node(NodeType::Generic));
     }
 }
