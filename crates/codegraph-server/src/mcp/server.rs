@@ -599,16 +599,30 @@ impl McpBackend {
             .first()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        let registry_value = serde_json::json!({
+        let workspace_dir = self.workspace_folders.first().map(|p| p.as_path());
+        let is_worktree = workspace_dir
+            .map(crate::domain::impact::is_linked_git_worktree)
+            .unwrap_or(false);
+        let git_common_dir = workspace_dir
+            .and_then(crate::domain::impact::resolve_git_common_dir)
+            .map(|p| p.to_string_lossy().into_owned());
+        let mut registry_value = serde_json::json!({
             "slug": self.project_slug,
             "workspace": workspace_path,
             "node_count": graph.node_count(),
             "edge_count": graph.edge_count(),
+            "is_worktree": is_worktree,
             "last_indexed": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         });
+        if let (Some(obj), Some(common)) = (registry_value.as_object_mut(), git_common_dir) {
+            obj.insert(
+                "git_common_dir".to_string(),
+                serde_json::Value::String(common),
+            );
+        }
         let registry_key = format!("_registry:{}", self.project_slug);
         rocks
             .put(
@@ -2677,6 +2691,20 @@ impl McpServer {
                         .get("direct_impacted")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
+                    let indirect_impacted = result
+                        .get("indirect_impacted")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let cross_project_impacted = result
+                        .get("cross_project_impacts")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let files_affected = result
+                        .get("files_affected")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
                     let risk_level = result
                         .get("risk_level")
                         .and_then(|v| v.as_str())
@@ -2695,6 +2723,9 @@ impl McpServer {
                         "summary": {
                             "total_impacted": total_impacted,
                             "direct_impacted": direct_impacted,
+                            "indirect_impacted": indirect_impacted,
+                            "cross_project_impacted": cross_project_impacted,
+                            "files_affected": files_affected,
                             "risk_level": risk_level,
                             "change_type": change_type,
                         }

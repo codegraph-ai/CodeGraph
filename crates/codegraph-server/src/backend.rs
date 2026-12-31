@@ -592,16 +592,26 @@ impl CodeGraphBackend {
         let mut rocks = crate::memory::open_shared_graph_db(&db_path)
             .map_err(|e| format!("Failed to open graph.db: {e}"))?;
 
-        let registry_value = serde_json::json!({
+        let is_worktree = crate::domain::impact::is_linked_git_worktree(workspace);
+        let git_common_dir = crate::domain::impact::resolve_git_common_dir(workspace)
+            .map(|p| p.to_string_lossy().into_owned());
+        let mut registry_value = serde_json::json!({
             "slug": slug,
             "workspace": workspace.display().to_string(),
             "node_count": graph.node_count(),
             "edge_count": graph.edge_count(),
+            "is_worktree": is_worktree,
             "last_indexed": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         });
+        if let (Some(obj), Some(common)) = (registry_value.as_object_mut(), git_common_dir) {
+            obj.insert(
+                "git_common_dir".to_string(),
+                serde_json::Value::String(common),
+            );
+        }
         let registry_key = format!("_registry:{slug}");
         rocks
             .put(

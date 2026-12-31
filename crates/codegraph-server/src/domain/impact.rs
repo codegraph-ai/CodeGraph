@@ -10,6 +10,7 @@ use crate::domain::node_props;
 use codegraph::{CodeGraph, Direction, EdgeType, NamespacedBackend, NodeId, StorageBackend};
 use serde::Serialize;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use tokio::sync::RwLock;
 
 // ============================================================
@@ -292,6 +293,320 @@ pub(crate) async fn analyze_impact(
     }
 }
 
+fn has_windows_drive(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/')
+}
+
+fn is_drive_only(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn normalize_path_str(path: &str) -> String {
+    let mut s = path.trim().replace('\\', "/");
+    // Strip Windows extended-length verbatim prefixes so `\\?\C:\foo` and `C:\foo` match.
+    if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    let is_unc = s.starts_with("//");
+    let rest = if is_unc {
+        s.trim_start_matches('/')
+    } else {
+        s.as_str()
+    };
+    let mut collapsed = String::with_capacity(s.len());
+    if is_unc {
+        collapsed.push_str("//");
+    }
+    let mut prev_slash = false;
+    for ch in rest.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    while collapsed.ends_with('/') {
+        if collapsed == "/" {
+            break;
+        }
+        let bytes = collapsed.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        collapsed.pop();
+    }
+    if has_windows_drive(&collapsed) {
+        collapsed.make_ascii_lowercase();
+    }
+    collapsed
+}
+
+fn collapse_dot_segments(norm: &str) -> String {
+    let (prefix, rest) = if let Some(after_unc) = norm.strip_prefix("//") {
+        let mut parts = after_unc.splitn(3, '/');
+        match (parts.next(), parts.next()) {
+            (Some(server), Some(share)) if !server.is_empty() && !share.is_empty() => {
+                (format!("//{server}/{share}"), parts.next().unwrap_or(""))
+            }
+            _ => ("//".to_string(), after_unc),
+        }
+    } else if has_windows_drive(norm) {
+        (norm[..2].to_string(), &norm[2..])
+    } else {
+        (String::new(), norm)
+    };
+
+    let rooted = !prefix.is_empty() || norm.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                if rooted {
+                    stack.pop();
+                } else if stack.last().is_some_and(|s| *s != "..") {
+                    stack.pop();
+                } else {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+
+    if prefix.is_empty() {
+        if rooted {
+            format!("/{}", stack.join("/"))
+        } else {
+            stack.join("/")
+        }
+    } else if stack.is_empty() {
+        format!("{prefix}/")
+    } else {
+        format!("{prefix}/{}", stack.join("/"))
+    }
+}
+
+fn canonical_path_key(path: &Path) -> String {
+    let norm = normalize_path_str(&path.to_string_lossy());
+    normalize_path_str(&collapse_dot_segments(&norm))
+}
+
+fn strip_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return None;
+    }
+    if prefix.ends_with('/') {
+        path.strip_prefix(prefix)
+    } else {
+        path.strip_prefix(prefix)?.strip_prefix('/')
+    }
+}
+
+fn has_worktree_segment(rel: &str) -> bool {
+    rel.split('/').any(|seg| seg == "worktrees" || seg == ".pane")
+}
+
+/// If `norm_path` sits inside `<repo>/worktrees/...`, `<repo>/.claude/worktrees/...`,
+/// or `<repo>/.pane/...`, return `<repo>`. Returns `None` for top-level folders such
+/// as `/worktrees/proj` or `c:/worktrees/proj` so unrelated projects under a shared
+/// container directory are not collapsed together.
+fn worktree_repo_root(norm_path: &str) -> Option<&str> {
+    let mut offset = 0usize;
+    for segment in norm_path.split('/') {
+        let seg_start = offset;
+        offset += segment.len() + 1;
+        if segment == "worktrees" || segment == ".pane" {
+            let prefix = norm_path[..seg_start].trim_end_matches('/');
+            let base = prefix.strip_suffix("/.claude").unwrap_or(prefix);
+            if !base.is_empty() && !is_drive_only(base) {
+                return Some(base);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn relative_or_normalized_path(node_path: &str, workspace_norm: Option<&str>) -> String {
+    let norm_path = normalize_path_str(node_path);
+    if let Some(ws) = workspace_norm {
+        if let Some(rel) = strip_path_prefix(&norm_path, ws) {
+            return rel.to_string();
+        }
+    }
+    norm_path
+}
+
+fn extract_workspace_from_registry_value(value: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(value)
+        .ok()
+        .and_then(|v| {
+            v.get("workspace")
+                .and_then(|w| w.as_str())
+                .map(str::to_string)
+        })
+}
+
+fn extract_git_common_dir_from_registry_value(value: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(value)
+        .ok()
+        .and_then(|v| {
+            v.get("git_common_dir")
+                .and_then(|g| g.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// True when `workspace` is a linked git worktree (`.git` is a file pointing
+/// to `gitdir:`), regardless of the folder name or nesting location.
+pub(crate) fn is_linked_git_worktree(workspace: &Path) -> bool {
+    workspace.join(".git").is_file()
+}
+
+/// Resolve the git common directory for `workspace` by reading `.git`
+/// (`gitdir:` + `commondir`) directly without spawning a `git` subprocess.
+/// Handles both normal repositories (`.git/` directory) and linked worktrees
+/// (`.git` file pointing to `<main>/.git/worktrees/<name>`).
+pub(crate) fn resolve_git_common_dir(workspace: &Path) -> Option<PathBuf> {
+    let dot_git = workspace.join(".git");
+    let resolved = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let content = std::fs::read_to_string(&dot_git).ok()?;
+        let raw_gitdir = content
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+            .trim();
+        if raw_gitdir.is_empty() {
+            return None;
+        }
+        let gitdir_path = Path::new(raw_gitdir);
+        let gitdir = if gitdir_path.is_absolute() {
+            gitdir_path.to_path_buf()
+        } else {
+            workspace.join(gitdir_path)
+        };
+        let commondir_file = gitdir.join("commondir");
+        if commondir_file.is_file() {
+            let raw_common = std::fs::read_to_string(&commondir_file).ok()?;
+            let trimmed = raw_common.trim();
+            if trimmed.is_empty() {
+                gitdir
+            } else {
+                let common_path = Path::new(trimmed);
+                if common_path.is_absolute() {
+                    common_path.to_path_buf()
+                } else {
+                    gitdir.join(common_path)
+                }
+            }
+        } else {
+            gitdir
+        }
+    } else {
+        return None;
+    };
+
+    Some(resolved.canonicalize().unwrap_or(resolved))
+}
+
+fn find_git_common_dir_for_file(file_path: &Path) -> Option<PathBuf> {
+    let mut current = file_path.parent()?;
+    loop {
+        if let Some(common_dir) = resolve_git_common_dir(current) {
+            return Some(common_dir);
+        }
+        current = current.parent()?;
+    }
+}
+
+fn should_skip_candidate_project(
+    current_workspace_norm: Option<&str>,
+    current_git_common_dir: Option<&str>,
+    source_file_norm: Option<&str>,
+    candidate_workspace_norm: Option<&str>,
+    candidate_git_common_dir: Option<&str>,
+) -> bool {
+    if let (Some(curr_git), Some(cand_git)) = (current_git_common_dir, candidate_git_common_dir) {
+        if curr_git == cand_git {
+            return true;
+        }
+    }
+
+    let Some(cand_ws) = candidate_workspace_norm else {
+        return false;
+    };
+
+    if let Some(curr_ws) = current_workspace_norm {
+        if curr_ws == cand_ws {
+            return true;
+        }
+        if let Some(rel) = strip_path_prefix(cand_ws, curr_ws) {
+            if has_worktree_segment(rel) {
+                return true;
+            }
+        }
+        if let Some(rel) = strip_path_prefix(curr_ws, cand_ws) {
+            if has_worktree_segment(rel) {
+                return true;
+            }
+        }
+    } else if let Some(src) = source_file_norm {
+        if let Some(base) = worktree_repo_root(cand_ws) {
+            if let Some(src_rel) = strip_path_prefix(src, base) {
+                if !has_worktree_segment(src_rel) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CrossProjectDedupKey {
+    project_key: String,
+    symbol_name: String,
+    path: String,
+    line_start: u32,
+    impact_type: String,
+}
+
+fn deduplicate_cross_project_impacts(
+    entries: Vec<(String, String, CrossProjectImpact)>,
+) -> Vec<CrossProjectImpact> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (project_key, dedup_path, impact) in entries {
+        let key = CrossProjectDedupKey {
+            project_key,
+            symbol_name: impact.symbol_name.clone(),
+            path: dedup_path,
+            line_start: impact.line_start,
+            impact_type: impact.impact_type.clone(),
+        };
+        if seen.insert(key) {
+            out.push(impact);
+        }
+    }
+    out
+}
+
 /// Search other indexed projects for functions that call, reference, or include
 /// the given symbol.
 ///
@@ -368,13 +683,52 @@ fn find_cross_project_consumers(
     // Extract the base file name from source path for include matching
     // e.g., "/path/to/ice_common.h" → "ice_common.h"
     let source_basename = source_file.and_then(|p| {
-        std::path::Path::new(p)
+        Path::new(p)
             .file_name()
             .map(|f| f.to_string_lossy().to_string())
     });
 
-    let mut results = Vec::new();
     let current_slug = current_project_slug.unwrap_or("");
+    let current_registry_value = if !current_slug.is_empty() {
+        entries.iter().find_map(|(key, value)| {
+            let key_str = String::from_utf8_lossy(key);
+            if key_str.strip_prefix("_registry:") == Some(current_slug) {
+                Some(value.as_slice())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let current_workspace_raw =
+        current_registry_value.and_then(extract_workspace_from_registry_value);
+    let current_workspace_norm = current_workspace_raw
+        .as_deref()
+        .map(normalize_path_str)
+        .filter(|s| !s.is_empty());
+    let current_git_common_dir = current_registry_value
+        .and_then(extract_git_common_dir_from_registry_value)
+        .map(PathBuf::from)
+        .or_else(|| {
+            current_workspace_raw
+                .as_deref()
+                .and_then(|ws| resolve_git_common_dir(Path::new(ws)))
+        })
+        .or_else(|| {
+            if current_workspace_norm.is_none() {
+                source_file.and_then(|sf| find_git_common_dir_for_file(Path::new(sf)))
+            } else {
+                None
+            }
+        })
+        .as_deref()
+        .map(canonical_path_key);
+    let source_file_norm = source_file
+        .map(normalize_path_str)
+        .filter(|s| !s.is_empty());
+
+    let mut raw_results = Vec::new();
 
     for (key, value) in entries {
         let slug = String::from_utf8_lossy(&key)
@@ -386,16 +740,47 @@ fn find_cross_project_consumers(
             continue;
         }
 
-        let project_name = serde_json::from_slice::<serde_json::Value>(&value)
-            .ok()
-            .and_then(|v| {
-                v.get("workspace").and_then(|n| n.as_str()).and_then(|p| {
-                    std::path::Path::new(p)
-                        .file_name()
-                        .map(|f| f.to_string_lossy().to_string())
-                })
+        let candidate_workspace_raw = extract_workspace_from_registry_value(&value);
+        let candidate_workspace_norm = candidate_workspace_raw
+            .as_deref()
+            .map(normalize_path_str)
+            .filter(|s| !s.is_empty());
+        let candidate_git_common_dir = extract_git_common_dir_from_registry_value(&value)
+            .map(PathBuf::from)
+            .or_else(|| {
+                candidate_workspace_raw
+                    .as_deref()
+                    .and_then(|ws| resolve_git_common_dir(Path::new(ws)))
+            })
+            .as_deref()
+            .map(canonical_path_key);
+
+        if should_skip_candidate_project(
+            current_workspace_norm.as_deref(),
+            current_git_common_dir.as_deref(),
+            source_file_norm.as_deref(),
+            candidate_workspace_norm.as_deref(),
+            candidate_git_common_dir.as_deref(),
+        ) {
+            tracing::debug!(
+                "[cross-project] Skipping self/worktree project '{}' ({:?})",
+                slug,
+                candidate_workspace_raw
+            );
+            continue;
+        }
+
+        let project_name = candidate_workspace_raw
+            .as_deref()
+            .and_then(|p| {
+                Path::new(p)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
             })
             .unwrap_or_else(|| slug.clone());
+        let project_key = candidate_git_common_dir
+            .or_else(|| candidate_workspace_norm.clone())
+            .unwrap_or_else(|| project_name.clone());
 
         let namespaced = NamespacedBackend::new(Box::new(rocks.clone()), &slug);
         let mut other_graph = match CodeGraph::with_backend(Box::new(namespaced)) {
@@ -410,18 +795,25 @@ fn find_cross_project_consumers(
         for (node_id, node) in other_graph.iter_nodes() {
             if let Some(calls) = node.properties.get_string_list_compat("unresolved_calls") {
                 if calls.iter().any(|c| c == symbol_name) && seen.insert(node_id) {
-                    results.push(CrossProjectImpact {
-                        project: project_name.clone(),
-                        symbol_name: node_props::name(node).to_string(),
-                        path: node_props::path(node).to_string(),
-                        line_start: node_props::line_start(node),
-                        impact_type: "caller".to_string(),
-                        signature: node
-                            .properties
-                            .get_string("signature")
-                            .map(|s| s.to_string()),
-                        severity: severity.to_string(),
-                    });
+                    let path = node_props::path(node).to_string();
+                    let dedup_path =
+                        relative_or_normalized_path(&path, candidate_workspace_norm.as_deref());
+                    raw_results.push((
+                        project_key.clone(),
+                        dedup_path,
+                        CrossProjectImpact {
+                            project: project_name.clone(),
+                            symbol_name: node_props::name(node).to_string(),
+                            path,
+                            line_start: node_props::line_start(node),
+                            impact_type: "caller".to_string(),
+                            signature: node
+                                .properties
+                                .get_string("signature")
+                                .map(|s| s.to_string()),
+                            severity: severity.to_string(),
+                        },
+                    ));
                 }
             }
 
@@ -431,18 +823,25 @@ fn find_cross_project_consumers(
                 .get_string_list_compat("unresolved_type_refs")
             {
                 if refs.iter().any(|r| r == symbol_name) && seen.insert(node_id) {
-                    results.push(CrossProjectImpact {
-                        project: project_name.clone(),
-                        symbol_name: node_props::name(node).to_string(),
-                        path: node_props::path(node).to_string(),
-                        line_start: node_props::line_start(node),
-                        impact_type: "type_reference".to_string(),
-                        signature: node
-                            .properties
-                            .get_string("signature")
-                            .map(|s| s.to_string()),
-                        severity: severity.to_string(),
-                    });
+                    let path = node_props::path(node).to_string();
+                    let dedup_path =
+                        relative_or_normalized_path(&path, candidate_workspace_norm.as_deref());
+                    raw_results.push((
+                        project_key.clone(),
+                        dedup_path,
+                        CrossProjectImpact {
+                            project: project_name.clone(),
+                            symbol_name: node_props::name(node).to_string(),
+                            path,
+                            line_start: node_props::line_start(node),
+                            impact_type: "type_reference".to_string(),
+                            signature: node
+                                .properties
+                                .get_string("signature")
+                                .map(|s| s.to_string()),
+                            severity: severity.to_string(),
+                        },
+                    ));
                 }
             }
         }
@@ -467,16 +866,25 @@ fn find_cross_project_consumers(
                                             if import_name.contains(basename.as_str())
                                                 && seen.insert(file_id)
                                             {
-                                                results.push(CrossProjectImpact {
-                                                    project: project_name.clone(),
-                                                    symbol_name: node_props::name(file_node)
-                                                        .to_string(),
-                                                    path: node_props::path(file_node).to_string(),
-                                                    line_start: 0,
-                                                    impact_type: "includer".to_string(),
-                                                    signature: None,
-                                                    severity: severity.to_string(),
-                                                });
+                                                let path = node_props::path(file_node).to_string();
+                                                let dedup_path = relative_or_normalized_path(
+                                                    &path,
+                                                    candidate_workspace_norm.as_deref(),
+                                                );
+                                                raw_results.push((
+                                                    project_key.clone(),
+                                                    dedup_path,
+                                                    CrossProjectImpact {
+                                                        project: project_name.clone(),
+                                                        symbol_name: node_props::name(file_node)
+                                                            .to_string(),
+                                                        path,
+                                                        line_start: 0,
+                                                        impact_type: "includer".to_string(),
+                                                        signature: None,
+                                                        severity: severity.to_string(),
+                                                    },
+                                                ));
                                             }
                                         }
                                     }
@@ -489,6 +897,8 @@ fn find_cross_project_consumers(
         }
     }
 
+    let results = deduplicate_cross_project_impacts(raw_results);
+
     if !results.is_empty() {
         tracing::info!(
             "Found {} cross-project consumers of '{}' across {} strategies",
@@ -499,4 +909,228 @@ fn find_cross_project_consumers(
     }
 
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_path_str_handles_windows_posix_and_verbatim_prefixes() {
+        assert_eq!(
+            normalize_path_str(r"C:\go\dieza-unet\"),
+            "c:/go/dieza-unet"
+        );
+        assert_eq!(
+            normalize_path_str("c:/go//dieza-unet"),
+            "c:/go/dieza-unet"
+        );
+        assert_eq!(
+            normalize_path_str(r"\\?\C:\go\dieza-unet"),
+            "c:/go/dieza-unet"
+        );
+        assert_eq!(
+            normalize_path_str(r"\\server\share\repo\"),
+            "//server/share/repo"
+        );
+        assert_eq!(normalize_path_str("/home/User/Repo/"), "/home/User/Repo");
+        assert_eq!(normalize_path_str("/"), "/");
+        assert_eq!(normalize_path_str(r"C:\"), "c:/");
+        assert_eq!(
+            collapse_dot_segments("c:/repo/.git/worktrees/feat/../.."),
+            "c:/repo/.git"
+        );
+    }
+
+    #[test]
+    fn resolve_git_common_dir_handles_main_repo_and_linked_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("repo");
+        let main_git = main_repo.join(".git");
+        let wt_gitdir = main_git.join("worktrees").join("feat");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+
+        // Nested worktree with absolute gitdir.
+        let nested_wt = main_repo.join("worktrees").join("feat");
+        std::fs::create_dir_all(&nested_wt).unwrap();
+        std::fs::write(
+            nested_wt.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        // External worktree (e.g. Pane) with relative gitdir.
+        let ext_wt = tmp.path().join("pane-wt");
+        std::fs::create_dir_all(&ext_wt).unwrap();
+        std::fs::write(
+            ext_wt.join(".git"),
+            "gitdir: ../repo/.git/worktrees/feat\n",
+        )
+        .unwrap();
+
+        // Submodule-like `.git` file without `commondir` stays distinct.
+        let sub_gitdir = main_git.join("modules").join("sub");
+        std::fs::create_dir_all(&sub_gitdir).unwrap();
+        let sub_repo = main_repo.join("sub");
+        std::fs::create_dir_all(&sub_repo).unwrap();
+        std::fs::write(
+            sub_repo.join(".git"),
+            format!("gitdir: {}\n", sub_gitdir.display()),
+        )
+        .unwrap();
+
+        // Non-git and empty gitdir cases return None.
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let empty_git = tmp.path().join("empty_git");
+        std::fs::create_dir_all(&empty_git).unwrap();
+        std::fs::write(empty_git.join(".git"), "gitdir:   \n").unwrap();
+
+        let main_key = canonical_path_key(&resolve_git_common_dir(&main_repo).unwrap());
+        let nested_key = canonical_path_key(&resolve_git_common_dir(&nested_wt).unwrap());
+        let ext_key = canonical_path_key(&resolve_git_common_dir(&ext_wt).unwrap());
+        let sub_key = canonical_path_key(&resolve_git_common_dir(&sub_repo).unwrap());
+
+        assert_eq!(main_key, nested_key);
+        assert_eq!(main_key, ext_key);
+        assert_ne!(main_key, sub_key);
+        assert!(resolve_git_common_dir(&plain).is_none());
+        assert!(resolve_git_common_dir(&empty_git).is_none());
+    }
+
+    #[test]
+    fn should_skip_candidate_project_filters_self_worktrees_and_commondir() {
+        // Identical workspace path (different slash/case spelling).
+        assert!(should_skip_candidate_project(
+            Some("c:/go/dieza-unet"),
+            None,
+            None,
+            Some("c:/go/dieza-unet"),
+            None,
+        ));
+        // Nested worktree layouts under current repo.
+        for nested in [
+            "c:/go/dieza-unet/worktrees/feat",
+            "c:/go/dieza-unet/.claude/worktrees/wt-1",
+            "c:/go/dieza-unet/.pane/wt-2",
+        ] {
+            assert!(
+                should_skip_candidate_project(
+                    Some("c:/go/dieza-unet"),
+                    None,
+                    None,
+                    Some(nested),
+                    None,
+                ),
+                "expected {nested} to be skipped"
+            );
+            // Reverse direction: running inside a worktree skips parent repo.
+            assert!(
+                should_skip_candidate_project(
+                    Some(nested),
+                    None,
+                    None,
+                    Some("c:/go/dieza-unet"),
+                    None,
+                ),
+                "expected parent repo to be skipped from {nested}"
+            );
+        }
+        // External Pane worktree caught by matching git_common_dir.
+        assert!(should_skip_candidate_project(
+            Some("c:/go/dieza-unet"),
+            Some("c:/go/dieza-unet/.git"),
+            None,
+            Some("c:/pane/dieza-unet-ext"),
+            Some("c:/go/dieza-unet/.git"),
+        ));
+        // Missing current_workspace still catches worktree of source_file's repo.
+        assert!(should_skip_candidate_project(
+            None,
+            None,
+            Some("c:/go/dieza-unet/src/model.py"),
+            Some("c:/go/dieza-unet/worktrees/feat"),
+            None,
+        ));
+        // Separate repos with shared prefix or shared parent named `worktrees` are kept.
+        assert!(!should_skip_candidate_project(
+            Some("c:/go/dieza-unet"),
+            Some("c:/go/dieza-unet/.git"),
+            None,
+            Some("c:/go/dieza-unet-cli"),
+            Some("c:/go/dieza-unet-cli/.git"),
+        ));
+        assert!(!should_skip_candidate_project(
+            Some("c:/worktrees/proj-a"),
+            None,
+            None,
+            Some("c:/worktrees/proj-b"),
+            None,
+        ));
+        assert!(!should_skip_candidate_project(
+            None,
+            None,
+            Some("c:/dev/worktrees/proj-a/src/main.rs"),
+            Some("c:/dev/worktrees/proj-b"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn deduplicate_cross_project_impacts_dedups_by_canonical_key() {
+        let make = |project: &str, symbol: &str, path: &str, line: u32, kind: &str| {
+            CrossProjectImpact {
+                project: project.to_string(),
+                symbol_name: symbol.to_string(),
+                path: path.to_string(),
+                line_start: line,
+                impact_type: kind.to_string(),
+                signature: None,
+                severity: "warning".to_string(),
+            }
+        };
+
+        let entries = vec![
+            (
+                "c:/repos/app/.git".to_string(),
+                relative_or_normalized_path(r"C:\repos\app\src\a.rs", Some("c:/repos/app")),
+                make("app", "run", r"C:\repos\app\src\a.rs", 10, "caller"),
+            ),
+            // Duplicate via worktree pointing to the same git_common_dir + relative path.
+            (
+                "c:/repos/app/.git".to_string(),
+                relative_or_normalized_path(
+                    r"C:\pane\app-wt\src\a.rs",
+                    Some("c:/pane/app-wt"),
+                ),
+                make("app-wt", "run", r"C:\pane\app-wt\src\a.rs", 10, "caller"),
+            ),
+            // Same symbol/path/line, different impact_type -> kept.
+            (
+                "c:/repos/app/.git".to_string(),
+                "src/a.rs".to_string(),
+                make("app", "run", r"C:\repos\app\src\a.rs", 10, "type_reference"),
+            ),
+            // Same symbol/path/type, different line -> kept.
+            (
+                "c:/repos/app/.git".to_string(),
+                "src/a.rs".to_string(),
+                make("app", "run", r"C:\repos\app\src\a.rs", 25, "caller"),
+            ),
+            // Different project_key -> kept.
+            (
+                "c:/repos/other/.git".to_string(),
+                "src/a.rs".to_string(),
+                make("other", "run", r"C:\repos\other\src\a.rs", 10, "caller"),
+            ),
+        ];
+
+        let deduped = deduplicate_cross_project_impacts(entries);
+        assert_eq!(deduped.len(), 4);
+        assert_eq!(deduped[0].project, "app");
+        assert_eq!(deduped[1].impact_type, "type_reference");
+        assert_eq!(deduped[2].line_start, 25);
+        assert_eq!(deduped[3].project, "other");
+    }
 }
