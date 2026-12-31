@@ -29,6 +29,21 @@ pub(crate) fn is_excluded_entry(
     path: &Path,
     is_dir: bool,
 ) -> bool {
+    is_excluded_entry_in_root(config, exclude_set, None, path, is_dir)
+}
+
+/// Like [`is_excluded_entry`], but when `root` is provided, also matches
+/// `exclude_set` against the workspace-relative forward-slash path so
+/// root-anchored `.codegraphignore` patterns such as `models/**` or `data/**`
+/// exclude `<root>/models/...` and `<root>/data/...` without excluding nested
+/// source directories like `<root>/src/pkg/models/...`.
+pub(crate) fn is_excluded_entry_in_root(
+    config: &IndexConfig,
+    exclude_set: &globset::GlobSet,
+    root: Option<&Path>,
+    path: &Path,
+    is_dir: bool,
+) -> bool {
     let Some(name) = path.file_name() else {
         return true;
     };
@@ -36,12 +51,114 @@ pub(crate) fn is_excluded_entry(
     if name.starts_with('.') {
         return true;
     }
-    if exclude_set.is_match(path) {
+    if let Some(root) = root {
+        if let Ok(rel) = path.strip_prefix(root) {
+            let rel_str = rel.to_string_lossy();
+            let rel_norm = if rel_str.contains('\\') {
+                std::borrow::Cow::Owned(rel_str.replace('\\', "/"))
+            } else {
+                rel_str
+            };
+            if !rel_norm.is_empty() {
+                if exclude_set.is_match(rel_norm.as_ref()) {
+                    return true;
+                }
+                if is_dir && exclude_set.is_match(format!("{}/", rel_norm.as_ref())) {
+                    return true;
+                }
+            }
+        }
+    }
+    let path_str = path.to_string_lossy();
+    let normalized = if path_str.contains('\\') {
+        std::borrow::Cow::Owned(path_str.replace('\\', "/"))
+    } else {
+        path_str
+    };
+    if exclude_set.is_match(normalized.as_ref()) {
+        return true;
+    }
+    if is_dir && exclude_set.is_match(format!("{}/", normalized.as_ref())) {
         return true;
     }
     is_dir
         && (config.exclude_dirs.iter().any(|d| d == name.as_ref())
             || exclude_set.is_match(name.as_ref()))
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+}
+
+fn push_unique(out: &mut Vec<String>, pattern: String) {
+    if !pattern.is_empty() && !out.contains(&pattern) {
+        out.push(pattern);
+    }
+}
+
+/// Normalize a single exclude pattern (e.g. from `.codegraphignore`) into one
+/// or more `globset`-compatible variants without mutating the raw entry in
+/// [`IndexConfig::exclude_patterns`].
+pub(crate) fn normalize_exclude_pattern(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut normalized = trimmed.replace('\\', "/");
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_string();
+    }
+
+    let is_dir_pattern = normalized.ends_with('/');
+    let p = normalized.trim_end_matches('/');
+    if p.is_empty() {
+        return Vec::new();
+    }
+
+    let mut variants = Vec::new();
+    if is_dir_pattern {
+        if let Some(base) = p.strip_prefix('/') {
+            // Leading `/` anchors the directory rule to the workspace root.
+            if base.is_empty() {
+                return Vec::new();
+            }
+            push_unique(&mut variants, base.to_string());
+            push_unique(&mut variants, format!("{base}/**"));
+        } else if p.starts_with("**/") || has_windows_drive_prefix(p) {
+            push_unique(&mut variants, p.to_string());
+            push_unique(&mut variants, format!("{p}/**"));
+        } else if p.contains('/') {
+            // Relative pattern containing `/` is anchored to the workspace root (gitignore semantics).
+            push_unique(&mut variants, p.to_string());
+            push_unique(&mut variants, format!("{p}/**"));
+        } else {
+            // Bare directory rule (e.g. `worktrees/`, `proof-*-*/`) matches at any depth.
+            push_unique(&mut variants, p.to_string());
+            push_unique(&mut variants, format!("**/{p}"));
+            push_unique(&mut variants, format!("**/{p}/**"));
+        }
+    } else if let Some(base) = p.strip_prefix('/') {
+        // Leading `/` anchors to the workspace root.
+        if !base.is_empty() {
+            push_unique(&mut variants, base.to_string());
+        }
+    } else if p.starts_with("**/") || has_windows_drive_prefix(p) {
+        push_unique(&mut variants, p.to_string());
+    } else if p.contains('/') {
+        // Relative pattern containing `/` (e.g. `data/**`, `models/**`, `src/generated/**`)
+        // is anchored to the workspace root per gitignore semantics.
+        push_unique(&mut variants, p.to_string());
+    } else {
+        push_unique(&mut variants, p.to_string());
+        push_unique(&mut variants, format!("**/{p}"));
+        if !p.contains(['*', '?', '[', ']', '{', '}', '.']) {
+            push_unique(&mut variants, format!("**/{p}/**"));
+        }
+    }
+
+    variants
 }
 
 /// Decides whether the file watcher may admit a path, by the same rule the
@@ -55,13 +172,13 @@ pub(crate) fn is_excluded_entry(
 /// Built per workspace root because `.codegraphignore` is read per root, as
 /// the indexer does. It is read once, when the watcher starts: editing
 /// `.codegraphignore` takes effect on the next start, like `--exclude`.
-pub(crate) struct WorkspaceFilter {
+pub struct WorkspaceFilter {
     /// `(root as given, root canonicalised, config, exclude globs)`.
     roots: Vec<(PathBuf, PathBuf, IndexConfig, globset::GlobSet)>,
 }
 
 impl WorkspaceFilter {
-    pub(crate) fn new(roots: &[PathBuf], base: &IndexConfig) -> Self {
+    pub fn new(roots: &[PathBuf], base: &IndexConfig) -> Self {
         let roots = roots
             .iter()
             .map(|root| {
@@ -81,7 +198,7 @@ impl WorkspaceFilter {
     /// file that still exists; every other check depends on the path alone.
     /// That keeps a delete for a file the index never held from being admitted
     /// on a technicality, and a delete for one it did hold from being refused.
-    pub(crate) fn admits(&self, path: &Path) -> bool {
+    pub fn admits(&self, path: &Path) -> bool {
         let Some((root, relative, config, exclude_set)) = self.locate(path) else {
             return false;
         };
@@ -92,11 +209,11 @@ impl WorkspaceFilter {
             return false;
         }
 
-        let mut current = root;
+        let mut current = root.clone();
         for (index, component) in components.iter().enumerate() {
             current.push(component);
             let is_dir = index + 1 < components.len();
-            if is_excluded_entry(config, exclude_set, &current, is_dir) {
+            if is_excluded_entry_in_root(config, exclude_set, Some(&root), &current, is_dir) {
                 return false;
             }
         }
@@ -115,7 +232,7 @@ impl WorkspaceFilter {
     /// missed: an edit re-parsed the file without removing its old symbols, a
     /// delete removed nothing, and the graph only ever grew. Translating at
     /// intake gives every later step one spelling.
-    pub(crate) fn indexed_form(&self, path: &Path) -> PathBuf {
+    pub fn indexed_form(&self, path: &Path) -> PathBuf {
         match self.locate(path) {
             Some((root, relative, _, _)) => root.join(relative),
             None => path.to_path_buf(),
@@ -441,16 +558,29 @@ impl IndexConfig {
         }
     }
 
-    /// Build a `GlobSet` from `exclude_patterns`.
+    /// Build a `GlobSet` from `exclude_patterns`, normalizing gitignore-like
+    /// directory and relative patterns into `globset`-compatible variants
+    /// without mutating the raw entries in `self.exclude_patterns`.
     pub(crate) fn build_exclude_set(&self) -> globset::GlobSet {
         let mut builder = globset::GlobSetBuilder::new();
+        let mut seen = std::collections::HashSet::new();
         for pattern in &self.exclude_patterns {
-            match globset::Glob::new(pattern) {
-                Ok(g) => {
-                    builder.add(g);
+            for normalized in normalize_exclude_pattern(pattern) {
+                if !seen.insert(normalized.clone()) {
+                    continue;
                 }
-                Err(e) => {
-                    tracing::warn!("Invalid exclude pattern '{}': {}", pattern, e);
+                match globset::Glob::new(&normalized) {
+                    Ok(g) => {
+                        builder.add(g);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Invalid exclude pattern '{}' (normalized '{}'): {}",
+                            pattern,
+                            normalized,
+                            e
+                        );
+                    }
                 }
             }
         }
@@ -533,7 +663,7 @@ impl Indexer {
             let mut folder_config = config.clone();
             folder_config.extend_from_codegraphignore(folder);
             let (total, parsed, skipped, by_lang, parser_errors) = self
-                .index_directory(graph, folder, &folder_config, 0, counter.clone())
+                .index_directory_in_root(graph, folder, folder, &folder_config, 0, counter.clone())
                 .await;
             result.total_files += total;
             result.files_parsed += parsed;
@@ -583,6 +713,31 @@ impl Indexer {
     pub fn index_directory<'a>(
         &'a self,
         graph: &'a Arc<RwLock<CodeGraph>>,
+        dir: &'a Path,
+        config: &'a IndexConfig,
+        depth: u32,
+        counter: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = (
+                        usize,
+                        usize,
+                        usize,
+                        std::collections::HashMap<String, usize>,
+                        std::collections::HashMap<String, usize>,
+                    ),
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.index_directory_in_root(graph, dir, dir, config, depth, counter)
+    }
+
+    fn index_directory_in_root<'a>(
+        &'a self,
+        graph: &'a Arc<RwLock<CodeGraph>>,
+        root: &'a Path,
         dir: &'a Path,
         config: &'a IndexConfig,
         depth: u32,
@@ -652,13 +807,13 @@ impl Indexer {
                 let path = entry.path();
 
                 let is_dir = path.is_dir();
-                if is_excluded_entry(config, &exclude_set, &path, is_dir) {
+                if is_excluded_entry_in_root(config, &exclude_set, Some(root), &path, is_dir) {
                     continue;
                 }
 
                 if is_dir {
                     let (t, p, s, child_by_lang, child_errors) = self
-                        .index_directory(graph, &path, config, depth + 1, counter.clone())
+                        .index_directory_in_root(graph, root, &path, config, depth + 1, counter.clone())
                         .await;
                     total += t;
                     parsed += p;
@@ -1021,5 +1176,226 @@ mod tests {
         assert!(!set.is_match("/repo/src/crypto.rs"));
         assert!(!set.is_match("/repo/src/keys.go"));
         assert!(!set.is_match("/repo/src/auth.py"));
+    }
+
+    #[test]
+    fn normalize_exclude_pattern_handles_dir_relative_and_windows_shapes() {
+        assert_eq!(
+            normalize_exclude_pattern("worktrees/"),
+            vec!["worktrees", "**/worktrees", "**/worktrees/**"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern("worktrees"),
+            vec!["worktrees", "**/worktrees", "**/worktrees/**"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern("data/**"),
+            vec!["data/**"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern(".venv-*/**"),
+            vec![".venv-*/**"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern("proof-*-*/"),
+            vec!["proof-*-*", "**/proof-*-*", "**/proof-*-*/**"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern("*.poc.cpp"),
+            vec!["*.poc.cpp", "**/*.poc.cpp"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern("src/generated/**"),
+            vec!["src/generated/**"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern("./worktrees/"),
+            vec!["worktrees", "**/worktrees", "**/worktrees/**"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern("/foo/"),
+            vec!["foo", "foo/**"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern("data\\sub\\"),
+            vec!["data/sub", "data/sub/**"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern("*.rs"),
+            vec!["*.rs", "**/*.rs"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern("build/out"),
+            vec!["build/out"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern("**/*.tar.gz"),
+            vec!["**/*.tar.gz"]
+        );
+        assert_eq!(
+            normalize_exclude_pattern("C:\\repo\\generated\\"),
+            vec!["C:/repo/generated", "C:/repo/generated/**"]
+        );
+    }
+
+    #[test]
+    fn is_excluded_entry_matches_windows_paths_for_worktrees_and_data() {
+        let mut config = filter_config(&[], 20);
+        config.exclude_patterns = vec![
+            "worktrees/".to_string(),
+            "data/**".to_string(),
+            ".venv-*/**".to_string(),
+            "proof-*-*/".to_string(),
+            "*.poc.cpp".to_string(),
+            "src/generated/**".to_string(),
+        ];
+        let set = config.build_exclude_set();
+
+        let root = Path::new(r"C:\go\dieza-unet");
+        assert!(is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\worktrees"),
+            true
+        ));
+        assert!(is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\worktrees\foo\bar.py"),
+            false
+        ));
+        assert!(is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\data"),
+            true
+        ));
+        assert!(is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\data\x.py"),
+            false
+        ));
+        // Root-anchored `data/**` must NOT exclude nested package source directories.
+        assert!(!is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\src\pkg\data"),
+            true
+        ));
+        assert!(!is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\src\pkg\data\svg_renderer.py"),
+            false
+        ));
+        assert!(is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\proof-1-2"),
+            true
+        ));
+        assert!(is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\proof-1-2\repro.c"),
+            false
+        ));
+        assert!(is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\src\case.poc.cpp"),
+            false
+        ));
+        assert!(is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\src\generated\pb.rs"),
+            false
+        ));
+        assert!(!is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\src\model.py"),
+            false
+        ));
+        assert!(!is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\src\worktrees_helper.py"),
+            false
+        ));
+        assert!(!is_excluded_entry_in_root(
+            &config,
+            &set,
+            Some(root),
+            Path::new(r"C:\go\dieza-unet\generated\keep.rs"),
+            false
+        ));
+
+        // Bare `worktrees` (no trailing slash) behaves identically.
+        let mut bare = filter_config(&[], 20);
+        bare.exclude_patterns = vec!["worktrees".to_string()];
+        let bare_set = bare.build_exclude_set();
+        assert!(is_excluded_entry(
+            &bare,
+            &bare_set,
+            Path::new(r"C:\go\dieza-unet\worktrees"),
+            true
+        ));
+        assert!(is_excluded_entry(
+            &bare,
+            &bare_set,
+            Path::new(r"C:\go\dieza-unet\worktrees\foo\bar.py"),
+            false
+        ));
+        assert!(!is_excluded_entry(
+            &bare,
+            &bare_set,
+            Path::new(r"C:\go\dieza-unet\src\model.py"),
+            false
+        ));
+    }
+
+    #[test]
+    fn workspace_filter_excludes_worktrees_and_data_from_codegraphignore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::write(
+            root.join(".codegraphignore"),
+            "worktrees/\ndata/**\nmodels/**\nproof-*-*/\n*.poc.cpp\nsrc/generated/**\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("worktrees/foo")).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::create_dir_all(root.join("src/pkg/models")).unwrap();
+        std::fs::create_dir_all(root.join("src/pkg/data")).unwrap();
+        std::fs::create_dir_all(root.join("src/generated")).unwrap();
+        std::fs::create_dir_all(root.join("proof-1-2")).unwrap();
+
+        let filter = WorkspaceFilter::new(std::slice::from_ref(&root), &filter_config(&[], 20));
+        assert!(!filter.admits(&root.join("worktrees/foo/bar.py")));
+        assert!(!filter.admits(&root.join("data/x.py")));
+        assert!(!filter.admits(&root.join("models/weights.py")));
+        assert!(filter.admits(&root.join("src/pkg/models/unet_v7.py")));
+        assert!(filter.admits(&root.join("src/pkg/data/svg_renderer.py")));
+        assert!(!filter.admits(&root.join("proof-1-2/poc.c")));
+        assert!(!filter.admits(&root.join("src/test.poc.cpp")));
+        assert!(!filter.admits(&root.join("src/generated/out.rs")));
+        assert!(filter.admits(&root.join("src/model.py")));
+        assert!(filter.admits(&root.join("src/worktrees_helper.py")));
     }
 }

@@ -167,6 +167,9 @@ pub struct CodeGraphBackend {
     /// Workspace folders
     pub workspace_folders: Arc<RwLock<Vec<std::path::PathBuf>>>,
 
+    /// Directories currently registered with the LSP file watcher.
+    watched_folders: Arc<RwLock<Vec<std::path::PathBuf>>>,
+
     /// File system watcher for incremental updates.
     file_watcher: Arc<Mutex<Option<FileWatcher>>>,
 
@@ -222,6 +225,7 @@ impl CodeGraphBackend {
             symbol_index: Arc::new(SymbolIndex::new()),
             memory_manager: std::sync::RwLock::new(Arc::new(MemoryManager::new(None))),
             workspace_folders: Arc::new(RwLock::new(Vec::new())),
+            watched_folders: Arc::new(RwLock::new(Vec::new())),
             file_watcher: Arc::new(Mutex::new(None)),
             branch_watcher: Arc::new(Mutex::new(None)),
             config: Arc::new(RwLock::new(CodeGraphConfig::default())),
@@ -283,6 +287,7 @@ impl CodeGraphBackend {
             symbol_index: Arc::new(SymbolIndex::new()),
             memory_manager: std::sync::RwLock::new(Arc::new(MemoryManager::new(None))),
             workspace_folders: Arc::new(RwLock::new(Vec::new())),
+            watched_folders: Arc::new(RwLock::new(Vec::new())),
             file_watcher: Arc::new(Mutex::new(None)),
             branch_watcher: Arc::new(Mutex::new(None)),
             config: Arc::new(RwLock::new(CodeGraphConfig::default())),
@@ -314,6 +319,13 @@ impl CodeGraphBackend {
 
     /// Start the file watcher for the given workspace folders.
     pub async fn start_file_watcher(&self, folders: &[PathBuf]) {
+        let config = self.config.read().await.clone();
+        let idx_config = Self::index_config_from_lsp(&config, &self.launch);
+        let filter = Arc::new(RwLock::new(crate::indexer::WorkspaceFilter::new(
+            folders,
+            &idx_config,
+        )));
+
         // Create the file watcher
         match FileWatcher::new(
             Arc::clone(&self.graph),
@@ -323,6 +335,7 @@ impl CodeGraphBackend {
             Arc::clone(&self.symbol_index),
             Arc::clone(&self.query_engine),
             self.embed_queue.clone(),
+            Arc::clone(&filter),
         ) {
             Ok(mut watcher) => {
                 // Start watching each folder
@@ -344,7 +357,8 @@ impl CodeGraphBackend {
                     }
                 }
 
-                // Store the watcher
+                // Store the watcher and active roots
+                *self.watched_folders.write().await = folders.to_vec();
                 *self.file_watcher.lock().await = Some(watcher);
             }
             Err(e) => {
@@ -358,22 +372,57 @@ impl CodeGraphBackend {
         }
     }
 
+    /// Rebuild the active file watcher's [`WorkspaceFilter`] from the current
+    /// watched directories and LSP settings without restarting the watcher.
+    async fn refresh_file_watcher_filter(&self) {
+        let filter_arc = {
+            let guard = self.file_watcher.lock().await;
+            guard.as_ref().map(FileWatcher::filter)
+        };
+        let Some(filter_arc) = filter_arc else {
+            return;
+        };
+        let roots = self.watched_folders.read().await.clone();
+        let config = self.config.read().await.clone();
+        let idx_config = Self::index_config_from_lsp(&config, &self.launch);
+        *filter_arc.write().await = crate::indexer::WorkspaceFilter::new(&roots, &idx_config);
+    }
+
     /// Add directories to the file watcher, creating one if it doesn't exist.
     ///
     /// Called after on-demand indexing so file changes trigger incremental updates.
     pub async fn watch_directories(&self, paths: &[PathBuf]) {
-        let mut guard = self.file_watcher.lock().await;
-        if let Some(ref mut watcher) = *guard {
-            for path in paths {
-                if let Err(e) = watcher.watch(path) {
-                    tracing::warn!("Failed to watch {}: {}", path.display(), e);
-                } else {
-                    tracing::info!("Now watching: {}", path.display());
+        let existing_filter = {
+            let mut guard = self.file_watcher.lock().await;
+            if let Some(ref mut watcher) = *guard {
+                for path in paths {
+                    if let Err(e) = watcher.watch(path) {
+                        tracing::warn!("Failed to watch {}: {}", path.display(), e);
+                    } else {
+                        tracing::info!("Now watching: {}", path.display());
+                    }
                 }
+                Some(watcher.filter())
+            } else {
+                None
             }
+        };
+
+        if let Some(filter_arc) = existing_filter {
+            let roots = {
+                let mut watched = self.watched_folders.write().await;
+                for path in paths {
+                    if !watched.contains(path) {
+                        watched.push(path.clone());
+                    }
+                }
+                watched.clone()
+            };
+            let config = self.config.read().await.clone();
+            let idx_config = Self::index_config_from_lsp(&config, &self.launch);
+            *filter_arc.write().await = crate::indexer::WorkspaceFilter::new(&roots, &idx_config);
         } else {
             // No watcher yet — create one
-            drop(guard);
             self.start_file_watcher(paths).await;
         }
     }
@@ -2620,6 +2669,7 @@ impl LanguageServer for CodeGraphBackend {
                     })?;
                 tracing::info!("Configuration updated: {:?}", new_config);
                 *self.config.write().await = new_config;
+                self.refresh_file_watcher_filter().await;
                 self.client
                     .log_message(MessageType::INFO, "Configuration updated")
                     .await;
