@@ -48,7 +48,7 @@ log = "0.4"
 
 # Static (lookup-table) embeddings: HuggingFace tokenizer + a safetensors
 # token->vector matrix, mean-pooled. No ONNX — the fast indexing path.
-tokenizers = "0.21"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 safetensors = "0.4"
 half = "2"
 

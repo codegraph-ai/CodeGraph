@@ -286,6 +286,17 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
+    /// Build a platform-native absolute path under the system temp directory.
+    fn test_path(relative: &str) -> std::path::PathBuf {
+        let mut path = std::env::temp_dir();
+        for segment in relative.split('/') {
+            if !segment.is_empty() {
+                path.push(segment);
+            }
+        }
+        path
+    }
+
     /// Helper to add a node to the symbol index
     fn add_node_to_index(
         backend: &CodeGraphBackend,
@@ -312,6 +323,8 @@ mod tests {
             CodeGraph::in_memory().expect("Failed to create graph"),
         ));
 
+        let file_path = test_path("test/file.rs");
+        let file_path_str = file_path.to_string_lossy().to_string();
         let (func_id, class_id) = {
             let mut g = graph.write().await;
 
@@ -323,7 +336,7 @@ mod tests {
             );
             props1.insert(
                 "path".to_string(),
-                PropertyValue::String("/test/file.rs".to_string()),
+                PropertyValue::String(file_path_str.clone()),
             );
             props1.insert("start_line".to_string(), PropertyValue::Int(10));
             props1.insert("end_line".to_string(), PropertyValue::Int(20));
@@ -341,10 +354,7 @@ mod tests {
                 "name".to_string(),
                 PropertyValue::String("TestClass".to_string()),
             );
-            props2.insert(
-                "path".to_string(),
-                PropertyValue::String("/test/file.rs".to_string()),
-            );
+            props2.insert("path".to_string(), PropertyValue::String(file_path_str));
             props2.insert("start_line".to_string(), PropertyValue::Int(30));
             props2.insert("end_line".to_string(), PropertyValue::Int(50));
             props2.insert("start_col".to_string(), PropertyValue::Int(0));
@@ -362,9 +372,24 @@ mod tests {
         let backend = CodeGraphBackend::new_for_test(graph, query_engine);
 
         // Add nodes to symbol index
-        let path = std::path::Path::new("/test/file.rs");
-        add_node_to_index(&backend, path, func_id, "test_function", "Function", 10, 20);
-        add_node_to_index(&backend, path, class_id, "TestClass", "Class", 30, 50);
+        add_node_to_index(
+            &backend,
+            &file_path,
+            func_id,
+            "test_function",
+            "Function",
+            10,
+            20,
+        );
+        add_node_to_index(
+            &backend,
+            &file_path,
+            class_id,
+            "TestClass",
+            "Class",
+            30,
+            50,
+        );
 
         (backend, func_id, class_id)
     }
@@ -559,7 +584,10 @@ mod tests {
             CodeGraph::in_memory().expect("Failed to create graph"),
         ));
 
-        let target_path = "/test/lens.rs";
+        let target_path = test_path("test/lens.rs");
+        let target_path_str = target_path.to_string_lossy().to_string();
+        let prod_caller_path = test_path("test/main.rs").to_string_lossy().to_string();
+        let test_caller_path = test_path("test/lens_test.rs").to_string_lossy().to_string();
         let (target_id, _prod_caller, _test_caller, _skipped_test) = {
             let mut g = graph.write().await;
 
@@ -576,11 +604,11 @@ mod tests {
 
             // Symbol under inspection, plus a test function in the same file
             // (must be skipped in the output).
-            let target = mk(&mut g, "do_work", target_path, 5, false);
-            let skipped_test = mk(&mut g, "test_does_work", target_path, 40, true);
+            let target = mk(&mut g, "do_work", &target_path_str, 5, false);
+            let skipped_test = mk(&mut g, "test_does_work", &target_path_str, 40, true);
             // A production caller and a test caller, both in other files.
-            let prod_caller = mk(&mut g, "run", "/test/main.rs", 3, false);
-            let test_caller = mk(&mut g, "test_do_work", "/test/lens_test.rs", 3, true);
+            let prod_caller = mk(&mut g, "run", &prod_caller_path, 3, false);
+            let test_caller = mk(&mut g, "test_do_work", &test_caller_path, 3, true);
 
             g.add_edge(prod_caller, target, EdgeType::Calls, PropertyMap::new())
                 .unwrap();
@@ -594,10 +622,7 @@ mod tests {
                 "name".to_string(),
                 PropertyValue::String("lens.rs".to_string()),
             );
-            file_props.insert(
-                "path".to_string(),
-                PropertyValue::String(target_path.to_string()),
-            );
+            file_props.insert("path".to_string(), PropertyValue::String(target_path_str));
             let file_id = g.add_node(NodeType::CodeFile, file_props).unwrap();
             g.add_edge(file_id, target, EdgeType::Contains, PropertyMap::new())
                 .unwrap();
@@ -607,12 +632,19 @@ mod tests {
 
         let query_engine = Arc::new(QueryEngine::new(Arc::clone(&graph)));
         let backend = CodeGraphBackend::new_for_test(graph, query_engine);
-        let path = std::path::Path::new(target_path);
-        add_node_to_index(&backend, path, target_id, "do_work", "Function", 5, 10);
+        add_node_to_index(
+            &backend,
+            &target_path,
+            target_id,
+            "do_work",
+            "Function",
+            5,
+            10,
+        );
         // The skipped in-file test must be indexed too, to prove it's filtered.
         add_node_to_index(
             &backend,
-            path,
+            &target_path,
             _skipped_test,
             "test_does_work",
             "Function",
@@ -620,7 +652,7 @@ mod tests {
             45,
         );
 
-        let uri = Url::from_file_path(target_path).unwrap().to_string();
+        let uri = Url::from_file_path(&target_path).unwrap().to_string();
         let response = backend
             .handle_get_document_code_lens(DocumentCodeLensParams { uri })
             .await

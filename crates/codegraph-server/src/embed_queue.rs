@@ -5,7 +5,7 @@
 //! coalesces a burst of edits into one batch per debounce window, re-embeds each
 //! file's symbols, prunes vectors orphaned by re-parsing, and persists the result.
 //!
-//! Embedding is RAM-gated for free: [`QueryEngine::update_file_vectors`] no-ops
+//! Embedding is RAM-gated for free: [`QueryEngine::update_files_vectors`] no-ops
 //! when no vector engine is loaded (e.g. the low-memory startup gate fired), so a
 //! burst of opens on a constrained machine can never trigger an OOM here.
 
@@ -102,11 +102,11 @@ impl EmbedQueue {
             }
 
             let count = pending.len();
-            for path in &pending {
-                query_engine
-                    .update_file_vectors(&path.to_string_lossy())
-                    .await;
-            }
+            let paths: Vec<String> = pending
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            query_engine.update_files_vectors(&paths).await;
             // Re-parsing reassigns node IDs; drop vectors whose node is gone.
             query_engine.prune_orphan_vectors().await;
 

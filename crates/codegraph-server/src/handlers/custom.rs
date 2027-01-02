@@ -630,6 +630,24 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
+    /// Build a platform-native absolute path under the system temp directory.
+    fn test_path(relative: &str) -> std::path::PathBuf {
+        let mut path = std::env::temp_dir();
+        for segment in relative.split('/') {
+            if !segment.is_empty() {
+                path.push(segment);
+            }
+        }
+        path
+    }
+
+    /// Build a valid `file://` URI for a platform-native test path.
+    fn test_uri(relative: &str) -> String {
+        Url::from_file_path(test_path(relative))
+            .expect("test path must be absolute")
+            .to_string()
+    }
+
     /// Helper to add a node to the symbol index
     fn add_node_to_index(
         backend: &CodeGraphBackend,
@@ -665,6 +683,8 @@ mod tests {
             CodeGraph::in_memory().expect("Failed to create graph"),
         ));
 
+        let main_path = test_path("test/main.rs").to_string_lossy().to_string();
+        let utils_path = test_path("test/utils.rs").to_string_lossy().to_string();
         let (file1_id, file2_id) = {
             let mut g = graph.write().await;
 
@@ -674,10 +694,7 @@ mod tests {
                 "name".to_string(),
                 PropertyValue::String("main.rs".to_string()),
             );
-            props1.insert(
-                "path".to_string(),
-                PropertyValue::String("/test/main.rs".to_string()),
-            );
+            props1.insert("path".to_string(), PropertyValue::String(main_path));
             props1.insert(
                 "language".to_string(),
                 PropertyValue::String("rust".to_string()),
@@ -692,10 +709,7 @@ mod tests {
                 "name".to_string(),
                 PropertyValue::String("utils.rs".to_string()),
             );
-            props2.insert(
-                "path".to_string(),
-                PropertyValue::String("/test/utils.rs".to_string()),
-            );
+            props2.insert("path".to_string(), PropertyValue::String(utils_path));
             props2.insert(
                 "language".to_string(),
                 PropertyValue::String("rust".to_string()),
@@ -712,6 +726,7 @@ mod tests {
         };
 
         let query_engine = Arc::new(QueryEngine::new(Arc::clone(&graph)));
+        query_engine.build_indexes().await;
         let backend = CodeGraphBackend::new_for_test(graph, query_engine);
 
         (backend, file1_id, file2_id)
@@ -723,6 +738,8 @@ mod tests {
             CodeGraph::in_memory().expect("Failed to create graph"),
         ));
 
+        let main_path = test_path("test/main.rs");
+        let main_path_str = main_path.to_string_lossy().to_string();
         let (func1_id, func2_id) = {
             let mut g = graph.write().await;
 
@@ -734,7 +751,7 @@ mod tests {
             );
             props1.insert(
                 "path".to_string(),
-                PropertyValue::String("/test/main.rs".to_string()),
+                PropertyValue::String(main_path_str.clone()),
             );
             props1.insert(
                 "signature".to_string(),
@@ -754,10 +771,7 @@ mod tests {
                 "name".to_string(),
                 PropertyValue::String("helper".to_string()),
             );
-            props2.insert(
-                "path".to_string(),
-                PropertyValue::String("/test/main.rs".to_string()),
-            );
+            props2.insert("path".to_string(), PropertyValue::String(main_path_str));
             props2.insert(
                 "signature".to_string(),
                 PropertyValue::String("fn helper() -> i32".to_string()),
@@ -783,9 +797,8 @@ mod tests {
         let backend = CodeGraphBackend::new_for_test(graph, query_engine);
 
         // Add to symbol index
-        let path = std::path::Path::new("/test/main.rs");
-        add_node_to_index(&backend, path, func1_id, "main", "Function", 1, 10);
-        add_node_to_index(&backend, path, func2_id, "helper", "Function", 15, 25);
+        add_node_to_index(&backend, &main_path, func1_id, "main", "Function", 1, 10);
+        add_node_to_index(&backend, &main_path, func2_id, "helper", "Function", 15, 25);
 
         (backend, func1_id, func2_id)
     }
@@ -891,7 +904,7 @@ mod tests {
         let backend = create_test_backend().await;
 
         let params = DependencyGraphParams {
-            uri: "file:///nonexistent/file.rs".to_string(),
+            uri: test_uri("nonexistent/file.rs"),
             depth: Some(2),
             include_external: Some(false),
             direction: None,
@@ -910,7 +923,7 @@ mod tests {
         let (backend, _file1_id, _file2_id) = create_backend_with_imports().await;
 
         let params = DependencyGraphParams {
-            uri: "file:///test/main.rs".to_string(),
+            uri: test_uri("test/main.rs"),
             depth: Some(3),
             include_external: Some(false),
             direction: None,
@@ -952,7 +965,7 @@ mod tests {
         let backend = create_test_backend().await;
 
         let params = CallGraphParams {
-            uri: "file:///test/main.rs".to_string(),
+            uri: test_uri("test/main.rs"),
             position: Position {
                 line: 0,
                 character: 0,
@@ -976,7 +989,7 @@ mod tests {
 
         // Position at line 1 (0-indexed = 0) which is within func1 (lines 1-10)
         let params = CallGraphParams {
-            uri: "file:///test/main.rs".to_string(),
+            uri: test_uri("test/main.rs"),
             position: Position {
                 line: 0,
                 character: 0,
@@ -1022,7 +1035,7 @@ mod tests {
         let backend = create_test_backend().await;
 
         let params = ImpactAnalysisParams {
-            uri: "file:///test/main.rs".to_string(),
+            uri: test_uri("test/main.rs"),
             position: Position {
                 line: 0,
                 character: 0,
@@ -1046,7 +1059,7 @@ mod tests {
         // Analyze impact on func2 which is called by func1
         // Position within func2 (lines 15-25, so 0-indexed = 14-24)
         let params = ImpactAnalysisParams {
-            uri: "file:///test/main.rs".to_string(),
+            uri: test_uri("test/main.rs"),
             position: Position {
                 line: 14,
                 character: 0,
@@ -1094,7 +1107,7 @@ mod tests {
         let backend = create_test_backend().await;
 
         let params = RelatedTestsParams {
-            uri: "file:///test/main.rs".to_string(),
+            uri: test_uri("test/main.rs"),
             position: Position {
                 line: 0,
                 character: 0,
@@ -1115,6 +1128,11 @@ mod tests {
             CodeGraph::in_memory().expect("Failed to create graph"),
         ));
 
+        let func_path = test_path("test/lib.rs");
+        let test_file_path = test_path("test/tests/lib_test.rs");
+        let func_path_str = func_path.to_string_lossy().to_string();
+        let test_file_path_str = test_file_path.to_string_lossy().to_string();
+
         let (func_id, test_id) = {
             let mut g = graph.write().await;
 
@@ -1124,10 +1142,7 @@ mod tests {
                 "name".to_string(),
                 PropertyValue::String("my_function".to_string()),
             );
-            props1.insert(
-                "path".to_string(),
-                PropertyValue::String("/test/lib.rs".to_string()),
-            );
+            props1.insert("path".to_string(), PropertyValue::String(func_path_str));
             props1.insert("line_start".to_string(), PropertyValue::Int(1));
             props1.insert("line_end".to_string(), PropertyValue::Int(10));
             let func_id = g.add_node(NodeType::Function, props1).unwrap();
@@ -1140,7 +1155,7 @@ mod tests {
             );
             props2.insert(
                 "path".to_string(),
-                PropertyValue::String("/test/tests/lib_test.rs".to_string()),
+                PropertyValue::String(test_file_path_str),
             );
             props2.insert("line_start".to_string(), PropertyValue::Int(1));
             props2.insert("line_end".to_string(), PropertyValue::Int(10));
@@ -1154,14 +1169,13 @@ mod tests {
         };
 
         let query_engine = Arc::new(QueryEngine::new(Arc::clone(&graph)));
+        query_engine.build_indexes().await;
         let backend = CodeGraphBackend::new_for_test(graph, query_engine);
 
         // Add to symbol index
-        let func_path = std::path::Path::new("/test/lib.rs");
-        let test_path = std::path::Path::new("/test/tests/lib_test.rs");
         add_node_to_index(
             &backend,
-            func_path,
+            &func_path,
             func_id,
             "my_function",
             "Function",
@@ -1170,7 +1184,7 @@ mod tests {
         );
         add_node_to_index(
             &backend,
-            test_path,
+            &test_file_path,
             test_id,
             "test_my_function",
             "Function",
@@ -1179,7 +1193,7 @@ mod tests {
         );
 
         let params = RelatedTestsParams {
-            uri: "file:///test/lib.rs".to_string(),
+            uri: test_uri("test/lib.rs"),
             position: Position {
                 line: 0,
                 character: 0,

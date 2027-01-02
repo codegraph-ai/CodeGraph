@@ -16,6 +16,7 @@
 
 pub mod engine;
 pub mod file_watcher;
+pub mod http;
 pub mod pro_hooks;
 pub mod protocol;
 pub mod resources;

@@ -167,6 +167,9 @@ pub struct CodeGraphBackend {
     /// Workspace folders
     pub workspace_folders: Arc<RwLock<Vec<std::path::PathBuf>>>,
 
+    /// Directories currently registered with the LSP file watcher.
+    watched_folders: Arc<RwLock<Vec<std::path::PathBuf>>>,
+
     /// File system watcher for incremental updates.
     file_watcher: Arc<Mutex<Option<FileWatcher>>>,
 
@@ -222,6 +225,7 @@ impl CodeGraphBackend {
             symbol_index: Arc::new(SymbolIndex::new()),
             memory_manager: std::sync::RwLock::new(Arc::new(MemoryManager::new(None))),
             workspace_folders: Arc::new(RwLock::new(Vec::new())),
+            watched_folders: Arc::new(RwLock::new(Vec::new())),
             file_watcher: Arc::new(Mutex::new(None)),
             branch_watcher: Arc::new(Mutex::new(None)),
             config: Arc::new(RwLock::new(CodeGraphConfig::default())),
@@ -283,6 +287,7 @@ impl CodeGraphBackend {
             symbol_index: Arc::new(SymbolIndex::new()),
             memory_manager: std::sync::RwLock::new(Arc::new(MemoryManager::new(None))),
             workspace_folders: Arc::new(RwLock::new(Vec::new())),
+            watched_folders: Arc::new(RwLock::new(Vec::new())),
             file_watcher: Arc::new(Mutex::new(None)),
             branch_watcher: Arc::new(Mutex::new(None)),
             config: Arc::new(RwLock::new(CodeGraphConfig::default())),
@@ -314,6 +319,13 @@ impl CodeGraphBackend {
 
     /// Start the file watcher for the given workspace folders.
     pub async fn start_file_watcher(&self, folders: &[PathBuf]) {
+        let config = self.config.read().await.clone();
+        let idx_config = Self::index_config_from_lsp(&config, &self.launch);
+        let filter = Arc::new(RwLock::new(crate::indexer::WorkspaceFilter::new(
+            folders,
+            &idx_config,
+        )));
+
         // Create the file watcher
         match FileWatcher::new(
             Arc::clone(&self.graph),
@@ -323,6 +335,7 @@ impl CodeGraphBackend {
             Arc::clone(&self.symbol_index),
             Arc::clone(&self.query_engine),
             self.embed_queue.clone(),
+            Arc::clone(&filter),
         ) {
             Ok(mut watcher) => {
                 // Start watching each folder
@@ -344,7 +357,8 @@ impl CodeGraphBackend {
                     }
                 }
 
-                // Store the watcher
+                // Store the watcher and active roots
+                *self.watched_folders.write().await = folders.to_vec();
                 *self.file_watcher.lock().await = Some(watcher);
             }
             Err(e) => {
@@ -358,22 +372,57 @@ impl CodeGraphBackend {
         }
     }
 
+    /// Rebuild the active file watcher's [`WorkspaceFilter`] from the current
+    /// watched directories and LSP settings without restarting the watcher.
+    async fn refresh_file_watcher_filter(&self) {
+        let filter_arc = {
+            let guard = self.file_watcher.lock().await;
+            guard.as_ref().map(FileWatcher::filter)
+        };
+        let Some(filter_arc) = filter_arc else {
+            return;
+        };
+        let roots = self.watched_folders.read().await.clone();
+        let config = self.config.read().await.clone();
+        let idx_config = Self::index_config_from_lsp(&config, &self.launch);
+        *filter_arc.write().await = crate::indexer::WorkspaceFilter::new(&roots, &idx_config);
+    }
+
     /// Add directories to the file watcher, creating one if it doesn't exist.
     ///
     /// Called after on-demand indexing so file changes trigger incremental updates.
     pub async fn watch_directories(&self, paths: &[PathBuf]) {
-        let mut guard = self.file_watcher.lock().await;
-        if let Some(ref mut watcher) = *guard {
-            for path in paths {
-                if let Err(e) = watcher.watch(path) {
-                    tracing::warn!("Failed to watch {}: {}", path.display(), e);
-                } else {
-                    tracing::info!("Now watching: {}", path.display());
+        let existing_filter = {
+            let mut guard = self.file_watcher.lock().await;
+            if let Some(ref mut watcher) = *guard {
+                for path in paths {
+                    if let Err(e) = watcher.watch(path) {
+                        tracing::warn!("Failed to watch {}: {}", path.display(), e);
+                    } else {
+                        tracing::info!("Now watching: {}", path.display());
+                    }
                 }
+                Some(watcher.filter())
+            } else {
+                None
             }
+        };
+
+        if let Some(filter_arc) = existing_filter {
+            let roots = {
+                let mut watched = self.watched_folders.write().await;
+                for path in paths {
+                    if !watched.contains(path) {
+                        watched.push(path.clone());
+                    }
+                }
+                watched.clone()
+            };
+            let config = self.config.read().await.clone();
+            let idx_config = Self::index_config_from_lsp(&config, &self.launch);
+            *filter_arc.write().await = crate::indexer::WorkspaceFilter::new(&roots, &idx_config);
         } else {
             // No watcher yet — create one
-            drop(guard);
             self.start_file_watcher(paths).await;
         }
     }
@@ -592,16 +641,26 @@ impl CodeGraphBackend {
         let mut rocks = crate::memory::open_shared_graph_db(&db_path)
             .map_err(|e| format!("Failed to open graph.db: {e}"))?;
 
-        let registry_value = serde_json::json!({
+        let is_worktree = crate::domain::impact::is_linked_git_worktree(workspace);
+        let git_common_dir = crate::domain::impact::resolve_git_common_dir(workspace)
+            .map(|p| p.to_string_lossy().into_owned());
+        let mut registry_value = serde_json::json!({
             "slug": slug,
             "workspace": workspace.display().to_string(),
             "node_count": graph.node_count(),
             "edge_count": graph.edge_count(),
+            "is_worktree": is_worktree,
             "last_indexed": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         });
+        if let (Some(obj), Some(common)) = (registry_value.as_object_mut(), git_common_dir) {
+            obj.insert(
+                "git_common_dir".to_string(),
+                serde_json::Value::String(common),
+            );
+        }
         let registry_key = format!("_registry:{slug}");
         rocks
             .put(
@@ -1227,7 +1286,6 @@ impl LanguageServer for CodeGraphBackend {
 
         let folders = self.workspace_folders.read().await.clone();
         let config = self.config.read().await.clone();
-        let mut total_indexed = 0;
         let mut files_parsed = 0usize;
 
         // Try to load persisted graph from previous session (RocksDB).
@@ -1312,7 +1370,6 @@ impl LanguageServer for CodeGraphBackend {
                 .indexer
                 .index_workspace(&self.graph, &paths_to_index, &idx_config)
                 .await;
-            total_indexed = result.total_files;
             files_parsed = result.files_parsed;
 
             if result.files_parsed > 0 {
@@ -2620,6 +2677,7 @@ impl LanguageServer for CodeGraphBackend {
                     })?;
                 tracing::info!("Configuration updated: {:?}", new_config);
                 *self.config.write().await = new_config;
+                self.refresh_file_watcher_filter().await;
                 self.client
                     .log_message(MessageType::INFO, "Configuration updated")
                     .await;
@@ -4288,6 +4346,17 @@ mod tests {
         }
     }
 
+    /// Build a platform-native absolute path under the system temp directory.
+    fn test_path(relative: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        for segment in relative.split('/') {
+            if !segment.is_empty() {
+                path.push(segment);
+            }
+        }
+        path
+    }
+
     mod workspace_paths {
         use super::*;
 
@@ -4295,42 +4364,39 @@ mod tests {
             InitializeParams::default()
         }
 
-        fn uri(path: &str) -> Url {
+        fn uri(path: &Path) -> Url {
             Url::from_file_path(path).expect("test path must be absolute")
         }
 
         #[test]
         fn prefers_workspace_folders() {
+            let from_folders = test_path("from-folders");
+            let from_root_uri = test_path("from-root-uri");
             let mut p = params();
             p.workspace_folders = Some(vec![WorkspaceFolder {
-                uri: uri("/tmp/from-folders"),
+                uri: uri(&from_folders),
                 name: "w".into(),
             }]);
             #[allow(deprecated)]
             {
-                p.root_uri = Some(uri("/tmp/from-root-uri"));
+                p.root_uri = Some(uri(&from_root_uri));
             }
 
-            assert_eq!(
-                workspace_paths_from(&p),
-                vec![std::path::PathBuf::from("/tmp/from-folders")]
-            );
+            assert_eq!(workspace_paths_from(&p), vec![from_folders]);
         }
 
         #[test]
         fn falls_back_to_root_uri() {
             // The case that was broken: a client sending only rootUri got a
             // server whose memory subsystem never initialised.
+            let from_root_uri = test_path("from-root-uri");
             let mut p = params();
             #[allow(deprecated)]
             {
-                p.root_uri = Some(uri("/tmp/from-root-uri"));
+                p.root_uri = Some(uri(&from_root_uri));
             }
 
-            assert_eq!(
-                workspace_paths_from(&p),
-                vec![std::path::PathBuf::from("/tmp/from-root-uri")]
-            );
+            assert_eq!(workspace_paths_from(&p), vec![from_root_uri]);
         }
 
         #[test]
@@ -4351,17 +4417,15 @@ mod tests {
         fn empty_folder_list_is_treated_as_absent() {
             // Some clients send [] together with a usable rootUri; taking the
             // empty list at face value would strand them.
+            let from_root_uri = test_path("from-root-uri");
             let mut p = params();
             p.workspace_folders = Some(vec![]);
             #[allow(deprecated)]
             {
-                p.root_uri = Some(uri("/tmp/from-root-uri"));
+                p.root_uri = Some(uri(&from_root_uri));
             }
 
-            assert_eq!(
-                workspace_paths_from(&p),
-                vec![std::path::PathBuf::from("/tmp/from-root-uri")]
-            );
+            assert_eq!(workspace_paths_from(&p), vec![from_root_uri]);
         }
 
         #[test]
@@ -4369,11 +4433,11 @@ mod tests {
             let mut p = params();
             p.workspace_folders = Some(vec![
                 WorkspaceFolder {
-                    uri: uri("/tmp/one"),
+                    uri: uri(&test_path("one")),
                     name: "one".into(),
                 },
                 WorkspaceFolder {
-                    uri: uri("/tmp/two"),
+                    uri: uri(&test_path("two")),
                     name: "two".into(),
                 },
             ]);
@@ -4404,6 +4468,7 @@ mod tests {
             CodeGraph::in_memory().expect("Failed to create graph"),
         ));
 
+        let file_path = test_path("test/file.rs").to_string_lossy().to_string();
         let (func1_id, func2_id) = {
             let mut g = graph.write().await;
 
@@ -4413,10 +4478,7 @@ mod tests {
                 "name".to_string(),
                 PropertyValue::String("test_function".to_string()),
             );
-            props1.insert(
-                "path".to_string(),
-                PropertyValue::String("/test/file.rs".to_string()),
-            );
+            props1.insert("path".to_string(), PropertyValue::String(file_path.clone()));
             props1.insert("line_start".to_string(), PropertyValue::Int(10));
             props1.insert("line_end".to_string(), PropertyValue::Int(20));
             props1.insert("col_start".to_string(), PropertyValue::Int(0));
@@ -4433,10 +4495,7 @@ mod tests {
                 "name".to_string(),
                 PropertyValue::String("caller_function".to_string()),
             );
-            props2.insert(
-                "path".to_string(),
-                PropertyValue::String("/test/file.rs".to_string()),
-            );
+            props2.insert("path".to_string(), PropertyValue::String(file_path));
             props2.insert("line_start".to_string(), PropertyValue::Int(30));
             props2.insert("line_end".to_string(), PropertyValue::Int(40));
             props2.insert("col_start".to_string(), PropertyValue::Int(0));

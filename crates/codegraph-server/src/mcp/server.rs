@@ -94,9 +94,38 @@ use crate::memory::{self, MemoryManager};
 use crate::parser_registry::ParserRegistry;
 use codegraph::{CodeGraph, NamespacedBackend, StorageBackend};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
+
+/// Parse a `file://` URI (including Windows `file:///C:/foo%20bar` and
+/// percent-encoded paths) or a plain filesystem path into a [`PathBuf`].
+pub(crate) fn parse_file_uri_or_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        if let Ok(url) = tower_lsp::lsp_types::Url::parse(trimmed) {
+            if let Ok(path) = url.to_file_path() {
+                return Some(path);
+            }
+        }
+        // Fallback for non-RFC file:// strings (e.g. `file://C:/path` or raw backslashes)
+        let rest = &trimmed[7..];
+        #[cfg(windows)]
+        {
+            let stripped = rest.strip_prefix('/').unwrap_or(rest);
+            return (!stripped.is_empty()).then(|| PathBuf::from(stripped));
+        }
+        #[cfg(not(windows))]
+        {
+            return (!rest.is_empty()).then(|| PathBuf::from(rest));
+        }
+    }
+    Some(PathBuf::from(trimmed))
+}
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "codegraph";
@@ -599,16 +628,30 @@ impl McpBackend {
             .first()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        let registry_value = serde_json::json!({
+        let workspace_dir = self.workspace_folders.first().map(|p| p.as_path());
+        let is_worktree = workspace_dir
+            .map(crate::domain::impact::is_linked_git_worktree)
+            .unwrap_or(false);
+        let git_common_dir = workspace_dir
+            .and_then(crate::domain::impact::resolve_git_common_dir)
+            .map(|p| p.to_string_lossy().into_owned());
+        let mut registry_value = serde_json::json!({
             "slug": self.project_slug,
             "workspace": workspace_path,
             "node_count": graph.node_count(),
             "edge_count": graph.edge_count(),
+            "is_worktree": is_worktree,
             "last_indexed": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         });
+        if let (Some(obj), Some(common)) = (registry_value.as_object_mut(), git_common_dir) {
+            obj.insert(
+                "git_common_dir".to_string(),
+                serde_json::Value::String(common),
+            );
+        }
         let registry_key = format!("_registry:{}", self.project_slug);
         rocks
             .put(
@@ -951,6 +994,17 @@ impl McpBackend {
         }
     }
 
+    /// Attach the shared VectorEngine from MemoryManager to QueryEngine if not
+    /// already attached (no-op in `--graph-only` mode).
+    async fn ensure_query_vector_engine(&self) {
+        if self.graph_only || self.query_engine.has_vector_engine().await {
+            return;
+        }
+        if let Some(engine) = self.memory_manager.get_vector_engine().await {
+            self.query_engine.set_vector_engine(engine).await;
+        }
+    }
+
     /// Index the workspace. Returns (total_files, files_actually_parsed).
     pub async fn index_workspace(&self) -> (usize, usize) {
         let config = self.index_config();
@@ -967,6 +1021,11 @@ impl McpBackend {
                     tracing::warn!("Failed to initialize memory manager: {:?}", e);
                 }
             }
+            // Attach VectorEngine unconditionally before the files_parsed /
+            // graph_has_data guard so later add_directory_to_index /
+            // add_files_to_index calls can embed symbols even after an empty
+            // workspace startup.
+            self.ensure_query_vector_engine().await;
         }
 
         // Delegate to the shared Indexer (handles dir walk, hashing, cross-file
@@ -998,9 +1057,7 @@ impl McpBackend {
             // analyze_impact, etc.) work on the graph alone.
             if self.graph_only {
                 tracing::info!("Graph-only mode — skipping embedding generation");
-            } else if let Some(engine) = self.memory_manager.get_vector_engine().await {
-                self.query_engine.set_vector_engine(engine).await;
-
+            } else if self.query_engine.has_vector_engine().await {
                 // Load persisted vectors synchronously (fast — just reads from RocksDB)
                 let load = self
                     .query_engine
@@ -1202,9 +1259,12 @@ impl McpBackend {
             // Rebuild query indexes
             self.query_engine.build_indexes().await;
             // Incrementally re-embed updated symbols
-            for path in paths.iter().chain(dependent_files.iter()) {
-                let path_str = path.to_string_lossy().to_string();
-                self.query_engine.update_file_vectors(&path_str).await;
+            if !self.graph_only {
+                self.ensure_query_vector_engine().await;
+                for path in paths.iter().chain(dependent_files.iter()) {
+                    let path_str = path.to_string_lossy().to_string();
+                    self.query_engine.update_file_vectors(&path_str).await;
+                }
             }
         }
 
@@ -1235,7 +1295,8 @@ impl McpBackend {
             // Rebuild indexes
             self.query_engine.build_indexes().await;
 
-            if embed {
+            if embed && !self.graph_only {
+                self.ensure_query_vector_engine().await;
                 tracing::info!("Embedding symbols from {:?}...", dir);
                 self.query_engine.build_symbol_vectors().await;
             }
@@ -1263,6 +1324,49 @@ pub struct McpServer {
     pro_provider: Arc<dyn super::pro_hooks::ProToolProvider>,
     /// Tool surface filter (defaults to `All` — pre-0.16.5 behavior)
     tool_profile: ToolProfile,
+    /// Optional explicit allowlist of MCP tool names (overrides `tool_profile` when non-empty)
+    allow_tools: Option<HashSet<String>>,
+}
+
+/// Build a filtered `tools/list` JSON-RPC response without requiring a loaded workspace.
+pub(crate) fn build_filtered_tools_list(
+    id: Option<Value>,
+    profile: ToolProfile,
+    allow_tools: Option<&HashSet<String>>,
+    pro_provider: &dyn super::pro_hooks::ProToolProvider,
+) -> JsonRpcResponse {
+    let effective_allow = allow_tools.filter(|s| !s.is_empty());
+
+    // Filter community tools by explicit allowlist (when set) or active profile.
+    let tools = get_all_tools();
+    let mut tools_json: Vec<Value> = tools
+        .iter()
+        .filter(|t| match effective_allow {
+            Some(allow) => allow.contains(&t.name),
+            None => tool_in_profile(&t.name, profile),
+        })
+        .map(|t| serde_json::to_value(t).unwrap())
+        .collect();
+
+    // Pro tools are appended when matched by the allowlist, or under `All`/`Security`.
+    let include_pro =
+        effective_allow.is_some() || matches!(profile, ToolProfile::All | ToolProfile::Security);
+    if include_pro {
+        for pro_tool in pro_provider.tools() {
+            if let Some(allow) = effective_allow {
+                if !allow.contains(pro_tool.name.as_str()) {
+                    continue;
+                }
+            }
+            tools_json.push(serde_json::json!({
+                "name": pro_tool.name,
+                "description": pro_tool.description,
+                "inputSchema": pro_tool.schema,
+            }));
+        }
+    }
+
+    JsonRpcResponse::success(id, serde_json::json!({ "tools": tools_json }))
 }
 
 impl McpServer {
@@ -1305,6 +1409,7 @@ impl McpServer {
             _file_watcher: None,
             pro_provider,
             tool_profile: ToolProfile::All,
+            allow_tools: None,
         }
     }
 
@@ -1312,6 +1417,18 @@ impl McpServer {
     /// `run()` to take effect. Returns self for builder-style chaining.
     pub fn with_tool_profile(mut self, profile: ToolProfile) -> Self {
         self.tool_profile = profile;
+        self
+    }
+
+    /// Restrict `tools/list` to an explicit set of tool names. When non-empty,
+    /// takes precedence over `tool_profile`.
+    pub fn with_allow_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        let set: HashSet<String> = names
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.allow_tools = if set.is_empty() { None } else { Some(set) };
         self
     }
 
@@ -1497,6 +1614,9 @@ impl McpServer {
                 Ok(Some(request)) => {
                     // JSON-RPC 2.0: notifications have no id and must not receive a response
                     let is_notification = request.id.is_none();
+                    if request.method == "tools/call" {
+                        tool_call_count += 1;
+                    }
                     let response = self.handle_request(request).await;
                     if !is_notification {
                         transport.write_response(&response).await?;
@@ -1559,14 +1679,13 @@ impl McpServer {
         }
     }
 
-    /// `&self` request dispatch for the socket engine (Model B): serves many
-    /// concurrent connections against one shared, already-indexed server.
-    /// Mirrors [`Self::handle_request`] but never mutates — `initialize` is
-    /// answered statically and indexing happened once at engine load. Returns
-    /// `None` for notifications (no response written).
-    pub(crate) async fn handle_request_shared(
+    /// Shared dispatch with optional per-connection tool filtering (`--profile`
+    /// and/or `--allow-tools` sent by a `--connect` shim in its attach frame).
+    pub(crate) async fn handle_request_shared_with_filter(
         &self,
         request: JsonRpcRequest,
+        profile_override: Option<ToolProfile>,
+        allow_override: Option<&HashSet<String>>,
     ) -> Option<JsonRpcResponse> {
         let id = request.id.clone();
         let resp = match request.method.as_str() {
@@ -1593,7 +1712,10 @@ impl McpServer {
                 JsonRpcResponse::success(id, serde_json::to_value(result).unwrap())
             }
             "ping" => JsonRpcResponse::success(id, serde_json::to_value(PingResult {}).unwrap()),
-            "tools/list" => self.handle_tools_list(id).await,
+            "tools/list" => {
+                self.handle_tools_list_filtered(id, profile_override, allow_override)
+                    .await
+            }
             "tools/call" => self.tools_call_response(id, request.params).await,
             "resources/list" => self.handle_resources_list(id).await,
             "resources/read" => self.handle_resources_read(id, request.params).await,
@@ -1621,21 +1743,8 @@ impl McpServer {
         if let Some(roots) = &init_params.roots {
             let root_paths: Vec<PathBuf> = roots
                 .iter()
-                .filter_map(|r| {
-                    r.uri
-                        .strip_prefix("file://")
-                        .map(PathBuf::from)
-                        .or_else(|| {
-                            // Accept bare paths too
-                            let p = PathBuf::from(&r.uri);
-                            if p.is_absolute() {
-                                Some(p)
-                            } else {
-                                None
-                            }
-                        })
-                })
-                .filter(|p| p.is_dir())
+                .filter_map(|r| parse_file_uri_or_path(&r.uri))
+                .filter(|p| p.is_absolute() && p.is_dir())
                 .collect();
 
             if !root_paths.is_empty() {
@@ -1685,31 +1794,25 @@ impl McpServer {
     }
 
     async fn handle_tools_list(&self, id: Option<Value>) -> JsonRpcResponse {
-        // Filter community tools by the active profile. `All` matches every
-        // tool (pre-0.16.5 behavior); narrower profiles cut the surface
-        // exposed to the agent to reduce prompt-context cost.
-        let tools = get_all_tools();
-        let mut tools_json: Vec<Value> = tools
-            .iter()
-            .filter(|t| tool_in_profile(&t.name, self.tool_profile))
-            .map(|t| serde_json::to_value(t).unwrap())
-            .collect();
+        self.handle_tools_list_filtered(id, None, None).await
+    }
 
-        // Pro tools are appended only under `All` or `Security` — the
-        // pro provider doesn't currently expose a categorisation, so we
-        // treat the entire pro surface as security-relevant.
-        let include_pro = matches!(self.tool_profile, ToolProfile::All | ToolProfile::Security);
-        if include_pro {
-            for pro_tool in self.pro_provider.tools() {
-                tools_json.push(serde_json::json!({
-                    "name": pro_tool.name,
-                    "description": pro_tool.description,
-                    "inputSchema": pro_tool.schema,
-                }));
-            }
-        }
-
-        JsonRpcResponse::success(id, serde_json::json!({ "tools": tools_json }))
+    async fn handle_tools_list_filtered(
+        &self,
+        id: Option<Value>,
+        profile_override: Option<ToolProfile>,
+        allow_override: Option<&HashSet<String>>,
+    ) -> JsonRpcResponse {
+        let effective_allow = allow_override
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.allow_tools.as_ref().filter(|s| !s.is_empty()));
+        let effective_profile = profile_override.unwrap_or(self.tool_profile);
+        build_filtered_tools_list(
+            id,
+            effective_profile,
+            effective_allow,
+            self.pro_provider.as_ref(),
+        )
     }
 
     async fn handle_tools_call(
@@ -2677,6 +2780,20 @@ impl McpServer {
                         .get("direct_impacted")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
+                    let indirect_impacted = result
+                        .get("indirect_impacted")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let cross_project_impacted = result
+                        .get("cross_project_impacts")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let files_affected = result
+                        .get("files_affected")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
                     let risk_level = result
                         .get("risk_level")
                         .and_then(|v| v.as_str())
@@ -2695,6 +2812,9 @@ impl McpServer {
                         "summary": {
                             "total_impacted": total_impacted,
                             "direct_impacted": direct_impacted,
+                            "indirect_impacted": indirect_impacted,
+                            "cross_project_impacted": cross_project_impacted,
+                            "files_affected": files_affected,
                             "risk_level": risk_level,
                             "change_type": change_type,
                         }
@@ -2745,8 +2865,21 @@ impl McpServer {
                 let mut json = serde_json::to_value(result).map_err(|e| e.to_string())?;
 
                 // Phase 2: auto-augment with indexed doc chunks if any
-                // exist. Search by filename + directory name to catch
-                // both "auth.rs" and "auth module" mentions in docs.
+                // exist and budget remains. Search by filename + directory name
+                // to catch both "auth.rs" and "auth module" mentions in docs.
+                let used_tokens = json
+                    .get("metadata")
+                    .and_then(|m| m.get("totalTokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let remaining = max_tokens.saturating_sub(used_tokens);
+                let symbol_name = json
+                    .get("primaryContext")
+                    .and_then(|p| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
                 let file_stem = path
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
@@ -2761,27 +2894,193 @@ impl McpServer {
                 } else {
                     format!("{} {}", parent_name, file_stem)
                 };
-                if !doc_query.is_empty() {
+                if remaining > 0 && !doc_query.is_empty() {
+                    // DocStore::search returns cosine similarity in [-1.0, 1.0].
+                    // Match server.rs stale-doc caution: below 0.45 is noise;
+                    // [0.45, 0.60) requires lexical overlap with file/parent/symbol;
+                    // >= 0.60 passes on strong semantic similarity alone.
+                    const MIN_DOC_SCORE: f32 = 0.45;
+                    const STRONG_DOC_SCORE: f32 = 0.60;
+                    const MIN_DOC_CONTENT_LEN: usize = 30;
+                    const MIN_TRUNCATED_CONTENT_LEN: usize = 16;
+                    const DESIGN_NOTE: &str =
+                        "Relevant sections from indexed project docs (via codegraph_index_markdown)";
+                    const GENERIC_TERMS: &[&str] = &[
+                        "src", "lib", "app", "mod", "index", "main", "test", "tests", "spec",
+                        "pkg", "cmd", "internal", "bin", "crates", "get", "set", "new", "run",
+                        "the", "and", "for",
+                    ];
+
+                    let mut query_terms: Vec<String> = Vec::new();
+                    for raw in [parent_name.as_str(), file_stem.as_str(), symbol_name.as_str()] {
+                        for tok in raw.split(|c: char| !c.is_alphanumeric()) {
+                            let lower = tok.to_ascii_lowercase();
+                            if lower.len() >= 3
+                                && !GENERIC_TERMS.contains(&lower.as_str())
+                                && !query_terms.contains(&lower)
+                            {
+                                query_terms.push(lower);
+                            }
+                        }
+                    }
+
                     if let Ok(doc_results) =
                         self.backend.memory_manager.search_docs(&doc_query, 2).await
                     {
-                        if !doc_results.is_empty() {
-                            let doc_chunks: Vec<serde_json::Value> = doc_results
-                                .iter()
-                                .map(|r| {
-                                    serde_json::json!({
-                                        "section": r.chunk.heading_path.join(" > "),
-                                        "source": r.chunk.source_file,
-                                        "content": r.chunk.content,
-                                        "score": (r.score * 1000.0).round() / 1000.0,
-                                    })
+                        let mut doc_chunks: Vec<serde_json::Value> = Vec::new();
+                        let mut design_tokens: usize = 0;
+
+                        for r in doc_results {
+                            let content = r.chunk.content.trim();
+                            if content.len() < MIN_DOC_CONTENT_LEN || r.score < MIN_DOC_SCORE {
+                                continue;
+                            }
+                            if r.score < STRONG_DOC_SCORE {
+                                if query_terms.is_empty() {
+                                    continue;
+                                }
+                                let source_name = std::path::Path::new(&r.chunk.source_file)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                let haystack = format!(
+                                    "{} {} {} {}",
+                                    r.chunk.heading_path.join(" "),
+                                    r.chunk.title,
+                                    source_name,
+                                    content
+                                )
+                                .to_ascii_lowercase();
+                                let has_overlap = haystack
+                                    .split(|c: char| !c.is_alphanumeric())
+                                    .any(|w| {
+                                        query_terms.iter().any(|t| {
+                                            w == t.as_str()
+                                                || (t.len() >= 5 && w.contains(t.as_str()))
+                                        })
+                                    });
+                                if !has_overlap {
+                                    continue;
+                                }
+                            }
+
+                            let section = r.chunk.heading_path.join(" > ");
+                            let score = (r.score * 1000.0).round() / 1000.0;
+                            let candidate = serde_json::json!({
+                                "section": section,
+                                "source": r.chunk.source_file,
+                                "content": content,
+                                "score": score,
+                            });
+                            doc_chunks.push(candidate);
+                            let full_tokens = crate::domain::ai_context::estimate_tokens(
+                                &serde_json::json!({
+                                    "note": DESIGN_NOTE,
+                                    "chunks": &doc_chunks,
                                 })
-                                .collect();
+                                .to_string(),
+                            );
+                            if full_tokens <= remaining {
+                                design_tokens = full_tokens;
+                                continue;
+                            }
+                            doc_chunks.pop();
+
+                            let empty_chunk = serde_json::json!({
+                                "section": section,
+                                "source": r.chunk.source_file,
+                                "content": "",
+                                "score": score,
+                            });
+                            doc_chunks.push(empty_chunk);
+                            let overhead_tokens = crate::domain::ai_context::estimate_tokens(
+                                &serde_json::json!({
+                                    "note": DESIGN_NOTE,
+                                    "chunks": &doc_chunks,
+                                })
+                                .to_string(),
+                            );
+                            doc_chunks.pop();
+
+                            if overhead_tokens >= remaining {
+                                continue;
+                            }
+                            let avail_tokens = remaining - overhead_tokens;
+                            let mut byte_budget = avail_tokens.saturating_mul(4);
+                            let suffix = "...";
+                            let mut fitted: Option<(serde_json::Value, usize)> = None;
+                            while byte_budget > suffix.len() {
+                                let mut end = (byte_budget - suffix.len()).min(content.len());
+                                while end > 0 && !content.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                let prefix = &content[..end];
+                                let cut = match prefix.rfind(|c: char| c.is_whitespace()) {
+                                    Some(idx) if idx > end / 2 => &prefix[..idx],
+                                    _ => prefix,
+                                }
+                                .trim_end();
+                                if cut.len() < MIN_TRUNCATED_CONTENT_LEN {
+                                    break;
+                                }
+                                let truncated_content = format!("{cut}{suffix}");
+                                let trunc_chunk = serde_json::json!({
+                                    "section": section,
+                                    "source": r.chunk.source_file,
+                                    "content": truncated_content,
+                                    "score": score,
+                                });
+                                doc_chunks.push(trunc_chunk.clone());
+                                let cand_tokens = crate::domain::ai_context::estimate_tokens(
+                                    &serde_json::json!({
+                                        "note": DESIGN_NOTE,
+                                        "chunks": &doc_chunks,
+                                    })
+                                    .to_string(),
+                                );
+                                doc_chunks.pop();
+                                if cand_tokens <= remaining {
+                                    fitted = Some((trunc_chunk, cand_tokens));
+                                    break;
+                                }
+                                let overshoot = (cand_tokens - remaining).saturating_mul(4).max(4);
+                                byte_budget = byte_budget.saturating_sub(overshoot);
+                            }
+                            if let Some((trunc_chunk, cand_tokens)) = fitted {
+                                doc_chunks.push(trunc_chunk);
+                                design_tokens = cand_tokens;
+                                if design_tokens >= remaining {
+                                    break;
+                                }
+                            }
+                        }
+
+                        if !doc_chunks.is_empty() {
                             if let Some(obj) = json.as_object_mut() {
-                                obj.insert("design_context".to_string(), serde_json::json!({
-                                    "note": "Relevant sections from indexed project docs (via codegraph_index_markdown)",
-                                    "chunks": doc_chunks,
-                                }));
+                                obj.insert(
+                                    "design_context".to_string(),
+                                    serde_json::json!({
+                                        "note": DESIGN_NOTE,
+                                        "chunks": doc_chunks,
+                                    }),
+                                );
+                                let new_total = used_tokens + design_tokens;
+                                if let Some(meta) =
+                                    obj.get_mut("metadata").and_then(|v| v.as_object_mut())
+                                {
+                                    meta.insert(
+                                        "totalTokens".to_string(),
+                                        serde_json::json!(new_total),
+                                    );
+                                    if let Some(stats) =
+                                        meta.get_mut("graphStats").and_then(|v| v.as_object_mut())
+                                    {
+                                        stats.insert(
+                                            "outputTokens".to_string(),
+                                            serde_json::json!(new_total),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -3480,16 +3779,10 @@ impl McpServer {
                     return Err("paths parameter is required (array of file paths)".to_string());
                 }
 
-                // Convert file:// URIs to plain paths
+                // Convert file:// URIs (including Windows file:///C:/...) to plain paths
                 let paths: Vec<PathBuf> = raw
                     .iter()
-                    .map(|s| {
-                        if let Some(p) = s.strip_prefix("file://") {
-                            PathBuf::from(p)
-                        } else {
-                            PathBuf::from(s)
-                        }
-                    })
+                    .filter_map(|s| parse_file_uri_or_path(s))
                     .collect();
 
                 let (indexed, failed) = self.backend.add_files_to_index(&paths).await;
@@ -3521,6 +3814,53 @@ impl McpServer {
                     "message": format!("Added {} files from {}{}", count, path,
                         if embed { " (with embeddings)" } else { "" })
                 }))
+            }
+
+            // ==================== Prune Stale Indexes ====================
+            "codegraph_prune_stale_indexes" => {
+                let dry_run = args
+                    .get("dryRun")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let include_missing_repos = args
+                    .get("includeMissing")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let include_with_memory = args
+                    .get("includeWithMemory")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let slug_filter = match args.get("slugs") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::Array(arr)) => {
+                        let mut slugs = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item
+                                .as_str()
+                                .ok_or("slugs parameter must be an array of strings")?;
+                            slugs.push(s.trim().to_string());
+                        }
+                        Some(slugs)
+                    }
+                    Some(_) => {
+                        return Err("slugs parameter must be an array of strings".to_string());
+                    }
+                };
+
+                let opts = super::engine::PruneOptions {
+                    dry_run,
+                    include_missing_repos,
+                    include_with_memory,
+                    active_seeds: self.backend.workspace_folders.clone(),
+                    slug_filter,
+                };
+                let report =
+                    tokio::task::spawn_blocking(move || super::engine::prune_stale_indexes(&opts))
+                        .await
+                        .map_err(|e| format!("Failed to run stale index prune task: {e}"))?;
+
+                serde_json::to_value(&report)
+                    .map_err(|e| format!("Failed to serialize prune report: {e}"))
             }
 
             // ==================== Docs Tools ====================
@@ -4034,7 +4374,13 @@ impl McpServer {
 
                 // ── Step 1: git diff --name-only for file list ──
                 let name_output = tokio::process::Command::new("git")
-                    .args(["diff", "--name-only", &format!("{}...HEAD", base)])
+                    .args([
+                        "-c",
+                        "core.quotepath=false",
+                        "diff",
+                        "--name-only",
+                        &format!("{}...HEAD", base),
+                    ])
                     .current_dir(&workspace_root)
                     .output()
                     .await
@@ -4062,17 +4408,18 @@ impl McpServer {
 
                 let changed_abs: Vec<String> = changed_rel
                     .iter()
-                    .map(|l| {
-                        std::path::Path::new(&workspace_root)
-                            .join(l)
-                            .to_string_lossy()
-                            .to_string()
-                    })
+                    .map(|l| join_and_normalize_pr_path(&workspace_root, l))
                     .collect();
 
                 // ── Step 2: git diff --stat for line counts ──
                 let stat_output = tokio::process::Command::new("git")
-                    .args(["diff", "--numstat", &format!("{}...HEAD", base)])
+                    .args([
+                        "-c",
+                        "core.quotepath=false",
+                        "diff",
+                        "--numstat",
+                        &format!("{}...HEAD", base),
+                    ])
                     .current_dir(&workspace_root)
                     .output()
                     .await
@@ -4091,91 +4438,100 @@ impl McpServer {
 
                 // ── Step 3: git diff with function context for change classification ──
                 let diff_full = tokio::process::Command::new("git")
-                    .args(["diff", "-U0", "--no-color", &format!("{}...HEAD", base)])
+                    .args([
+                        "-c",
+                        "core.quotepath=false",
+                        "diff",
+                        "-U0",
+                        "--no-color",
+                        &format!("{}...HEAD", base),
+                    ])
                     .current_dir(&workspace_root)
                     .output()
                     .await
                     .ok();
 
                 // Parse diff hunks to find which line ranges changed per file
-                let mut file_changed_lines: std::collections::HashMap<String, Vec<(u32, u32)>> =
+                let mut file_changed_lines: std::collections::HashMap<String, Vec<HunkRange>> =
                     std::collections::HashMap::new();
                 if let Some(out) = &diff_full {
                     let diff_text = String::from_utf8_lossy(&out.stdout);
                     let mut current_file: Option<String> = None;
                     for line in diff_text.lines() {
-                        if line.starts_with("+++ b/") {
-                            let rel = &line[6..];
-                            current_file = Some(
-                                std::path::Path::new(&workspace_root)
-                                    .join(rel)
-                                    .to_string_lossy()
-                                    .to_string(),
-                            );
-                        } else if line.starts_with("@@ ") {
-                            // Parse @@ -old,count +new,count @@
+                        if let Some(rel) = line.strip_prefix("+++ b/") {
+                            current_file = Some(join_and_normalize_pr_path(&workspace_root, rel));
+                        } else if let Some(hunk) = parse_hunk_new_range(line) {
                             if let Some(ref f) = current_file {
-                                if let Some(plus) = line.find('+') {
-                                    let after = &line[plus + 1..];
-                                    let end = after.find(' ').unwrap_or(after.len());
-                                    let range = &after[..end];
-                                    let parts: Vec<&str> = range.split(',').collect();
-                                    let start: u32 = parts[0].parse().unwrap_or(0);
-                                    let count: u32 =
-                                        parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
-                                    file_changed_lines
-                                        .entry(f.clone())
-                                        .or_default()
-                                        .push((start, start + count));
-                                }
+                                file_changed_lines.entry(f.clone()).or_default().push(hunk);
                             }
                         }
                     }
                 }
 
-                // ── Step 4: graph analysis per changed function ──
+                // ── Step 4: graph analysis per changed symbol ──
                 let graph = self.backend.graph.read().await;
                 let mut file_impacts = Vec::new();
                 let mut all_callers = Vec::new();
                 let mut all_tests = Vec::new();
                 let mut untested_functions = Vec::new();
                 let mut total_direct = 0usize;
-                // Callers of signature-changed functions — the ones that can
+                // Callers of signature-changed symbols — the ones that can
                 // actually break. Body-only changes don't break callers, so
                 // they shouldn't drive the risk level or blast radius.
                 let mut breaking_callers = 0usize;
                 let mut all_affected_files = std::collections::HashSet::new();
                 let mut func_details = Vec::new();
 
-                for (idx, file) in changed_abs.iter().enumerate() {
-                    let file_nodes: Vec<(codegraph::NodeId, String, u32, u32)> = graph
-                        .iter_nodes()
-                        .filter(|(_, n)| {
-                            n.node_type == codegraph::NodeType::Function
-                                && n.properties
-                                    .get_string("path")
-                                    .map_or(false, |p| p == file.as_str())
-                        })
-                        .map(|(id, n)| {
+                let changed_index: std::collections::HashMap<&str, usize> = changed_abs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, f)| (f.as_str(), idx))
+                    .collect();
+                let mut nodes_by_file: Vec<
+                    Vec<(
+                        codegraph::NodeId,
+                        codegraph::NodeType,
+                        String,
+                        u32,
+                        u32,
+                        Option<String>,
+                    )>,
+                > = vec![Vec::new(); changed_abs.len()];
+                for (id, n) in graph.iter_nodes() {
+                    if !is_trackable_pr_node(n.node_type) {
+                        continue;
+                    }
+                    if let Some(raw_path) = n.properties.get_string("path") {
+                        let norm_path = normalize_pr_path(raw_path);
+                        if let Some(&idx) = changed_index.get(norm_path.as_str()) {
                             let name = crate::domain::node_props::name(n).to_string();
                             let ls = crate::domain::node_props::line_start(n);
                             let le = crate::domain::node_props::line_end(n);
-                            (id, name, ls, le)
-                        })
-                        .collect();
+                            let sig = n.properties.get_string("signature").map(str::to_string);
+                            nodes_by_file[idx].push((id, n.node_type, name, ls, le, sig));
+                        }
+                    }
+                }
 
+                for (idx, file) in changed_abs.iter().enumerate() {
+                    let file_nodes = &nodes_by_file[idx];
                     let changed_ranges = file_changed_lines.get(file);
                     let mut changed_func_names: Vec<&str> = Vec::new();
 
-                    for (node_id, func_name, line_start, line_end) in &file_nodes {
+                    for (node_id, node_type, func_name, line_start, line_end, signature) in
+                        file_nodes
+                    {
+                        let effective_end = (*line_end).max(*line_start);
+                        let sig_end =
+                            signature_span_end(*line_start, effective_end, signature.as_deref());
                         // #85: Classify change type based on diff hunks
                         let change_type = if let Some(ranges) = changed_ranges {
                             let func_touched = ranges
                                 .iter()
-                                .any(|(s, e)| *s <= *line_end && *e >= *line_start);
+                                .any(|&h| hunk_touches_range(h, *line_start, effective_end));
                             let sig_line_touched = ranges
                                 .iter()
-                                .any(|(s, e)| *s <= *line_start && *e >= *line_start);
+                                .any(|&h| hunk_touches_range(h, *line_start, sig_end));
                             if !func_touched {
                                 "unchanged"
                             } else if sig_line_touched {
@@ -4192,21 +4548,27 @@ impl McpServer {
                         }
                         changed_func_names.push(func_name.as_str());
 
-                        // Collect callers. Only genuine call edges: a raw
-                        // incoming-neighbor scan also returns the containing
-                        // file/class `Contains` edge, which would report the
-                        // declaring file as a breaking caller of every function.
-                        // Same filter as the CodeLens handler, so PR-review and
-                        // CodeLens agree on the count as well as on what a test
-                        // caller is.
+                        // Collect direct callers (depth 1) and indirect test/exercising
+                        // callers (up to depth 3) over call-like incoming edges.
+                        // Traversing `&graph` directly avoids re-acquiring the graph
+                        // lock via `QueryEngine::get_callers` while holding the read
+                        // guard and also covers Invokes/Instantiates/RuntimeCalls.
                         let mut caller_count = 0u32;
                         let mut has_test_caller = false;
-                        if let Ok(neighbors) = graph.get_neighbors_by_edge_type(
-                            *node_id,
-                            codegraph::Direction::Incoming,
-                            codegraph::EdgeType::Calls,
-                        ) {
-                            for caller_id in neighbors {
+                        let mut visited = HashSet::new();
+                        let mut queue = std::collections::VecDeque::new();
+                        visited.insert(*node_id);
+                        queue.push_back((*node_id, 0u32));
+
+                        while let Some((current_id, depth)) = queue.pop_front() {
+                            if depth >= 3 {
+                                continue;
+                            }
+                            let next_depth = depth + 1;
+                            for caller_id in incoming_call_neighbors(&graph, current_id) {
+                                if !visited.insert(caller_id) {
+                                    continue;
+                                }
                                 if let Ok(caller) = graph.get_node(caller_id) {
                                     let cname = crate::domain::node_props::name(caller);
                                     let cfile = caller.properties.get_string("path").unwrap_or("");
@@ -4214,13 +4576,10 @@ impl McpServer {
                                     // heuristics) so PR-review and CodeLens agree on what a test
                                     // caller is.
                                     let is_test = crate::domain::node_props::is_test_like(caller);
-                                    // Callers under examples/ (and doctests) exercise the
-                                    // function at runtime — count them as coverage, not as
-                                    // breakable production callers. This is what covers code
-                                    // driven only by eval/example harnesses.
-                                    let is_exercising = !is_test
-                                        && (cfile.contains("/examples/")
-                                            || cfile.contains("/benches/"));
+                                    // Callers under examples/ or benches/ (and doctests) exercise
+                                    // the symbol at runtime — count them as coverage, not as
+                                    // breakable production callers.
+                                    let is_exercising = !is_test && is_exercising_path(cfile);
 
                                     if is_test || is_exercising {
                                         has_test_caller = true;
@@ -4228,13 +4587,18 @@ impl McpServer {
                                             "test": cname, "file": cfile, "covers": func_name,
                                         }));
                                     } else {
-                                        all_affected_files.insert(cfile.to_string());
-                                        caller_count += 1;
-                                        if !compact {
-                                            all_callers.push(serde_json::json!({
-                                                "caller": cname, "file": cfile,
-                                                "calls": func_name, "breaking": change_type == "signature_changed",
-                                            }));
+                                        if next_depth == 1 {
+                                            all_affected_files.insert(cfile.to_string());
+                                            caller_count += 1;
+                                            if !compact {
+                                                all_callers.push(serde_json::json!({
+                                                    "caller": cname, "file": cfile,
+                                                    "calls": func_name, "breaking": change_type == "signature_changed",
+                                                }));
+                                            }
+                                        }
+                                        if next_depth < 3 {
+                                            queue.push_back((caller_id, next_depth));
                                         }
                                     }
                                 }
@@ -4246,17 +4610,18 @@ impl McpServer {
                         }
 
                         // #87: Test gap — function has no test callers.
-                        // Skip functions that ARE tests (they don't need
-                        // their own coverage) and trivial getters/setters.
+                        // Only flag Function nodes (types/structs/variables are still
+                        // checked for callers without distorting test-gap risk), and
+                        // skip functions that ARE tests.
                         let fn_is_test = graph
                             .get_node(*node_id)
                             .ok()
-                            .is_some_and(|n| crate::domain::node_props::is_test(n))
-                            || func_name.to_lowercase().starts_with("test_")
-                            || func_name.to_lowercase().contains("_test")
-                            || changed_rel[idx].contains("/tests/")
-                            || changed_rel[idx].contains("_test.");
-                        if !has_test_caller && !fn_is_test {
+                            .is_some_and(crate::domain::node_props::is_test_like)
+                            || is_test_rel_path(&changed_rel[idx]);
+                        if *node_type == codegraph::NodeType::Function
+                            && !has_test_caller
+                            && !fn_is_test
+                        {
                             untested_functions.push(serde_json::json!({
                                 "function": func_name,
                                 "file": &changed_rel[idx],
@@ -4296,14 +4661,9 @@ impl McpServer {
                     }));
                 }
 
-                // Dedup tests
-                let unique_tests: Vec<_> = {
-                    let mut seen = std::collections::HashSet::new();
-                    all_tests
-                        .into_iter()
-                        .filter(|t| seen.insert(t["test"].as_str().unwrap_or("").to_string()))
-                        .collect()
-                };
+                // Dedup tests by (normalized path, name) so identically named tests
+                // in different files are preserved.
+                let unique_tests = dedup_tests_by_path_and_name(all_tests);
 
                 // Dedup test gaps by (function, file) — incremental indexing
                 // can leave duplicate function nodes in the graph.
@@ -4326,17 +4686,7 @@ impl McpServer {
                 let affected_modules: Vec<String> = {
                     let mut mods: Vec<String> = all_affected_files
                         .iter()
-                        .filter_map(|f| std::path::Path::new(f).parent())
-                        .map(|p| {
-                            let s = p.to_string_lossy().to_string();
-                            s.rsplit('/')
-                                .take(3)
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .rev()
-                                .collect::<Vec<_>>()
-                                .join("/")
-                        })
+                        .filter_map(|f| affected_module_from_path(f))
                         .collect::<std::collections::HashSet<_>>()
                         .into_iter()
                         .collect();
@@ -4726,13 +5076,26 @@ impl McpServer {
                 let unresolved_count = typed_result.unresolved_imports.len();
                 let dead_imports: Vec<_> =
                     typed_result.dead_imports.into_iter().take(limit).collect();
+                let returned_count = dead_imports.len();
+                let has_more = dead_count > returned_count;
+                let truncated = has_more;
+                let unresolved_imports: Vec<_> = typed_result
+                    .unresolved_imports
+                    .into_iter()
+                    .take(limit)
+                    .collect();
+                let unresolved_has_more = unresolved_count > unresolved_imports.len();
 
                 Ok(serde_json::json!({
                     "dead_imports": dead_imports,
-                    "unresolved_imports": typed_result.unresolved_imports,
+                    "unresolved_imports": unresolved_imports,
                     "total_imports": total_imports,
                     "dead_count": dead_count,
+                    "returned_count": returned_count,
+                    "has_more": has_more,
+                    "truncated": truncated,
                     "unresolved_count": unresolved_count,
+                    "unresolved_has_more": unresolved_has_more,
                     "scanned_file": file_path,
                 }))
             }
@@ -5012,6 +5375,245 @@ fn parse_node_id(s: &str) -> Option<codegraph::NodeId> {
     s.parse::<codegraph::NodeId>().ok()
 }
 
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/')
+}
+
+fn normalize_pr_path(path: &str) -> String {
+    let mut s = path.trim().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    while let Some(rest) = s.strip_prefix("./") {
+        if rest.is_empty() {
+            break;
+        }
+        s = rest.to_string();
+    }
+    let is_unc = s.starts_with("//");
+    let rest = if is_unc {
+        s.trim_start_matches('/')
+    } else {
+        s.as_str()
+    };
+    let mut collapsed = String::with_capacity(s.len());
+    if is_unc {
+        collapsed.push_str("//");
+    }
+    let mut prev_slash = false;
+    for ch in rest.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    while collapsed.ends_with('/') {
+        if collapsed == "/" {
+            break;
+        }
+        let bytes = collapsed.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        collapsed.pop();
+    }
+    if cfg!(windows) || has_windows_drive_prefix(&collapsed) {
+        collapsed.make_ascii_lowercase();
+    }
+    collapsed
+}
+
+fn join_and_normalize_pr_path(workspace_root: &str, rel_path: &str) -> String {
+    let rel = rel_path.trim().replace('\\', "/");
+    let rel = rel.strip_prefix("./").unwrap_or(&rel);
+    let joined = std::path::Path::new(workspace_root)
+        .join(rel)
+        .to_string_lossy()
+        .to_string();
+    normalize_pr_path(&joined)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HunkRange {
+    start: u32,
+    end: u32,
+    is_deletion: bool,
+}
+
+fn parse_hunk_new_range(line: &str) -> Option<HunkRange> {
+    if !line.starts_with("@@ ") {
+        return None;
+    }
+    let plus = line.find(" +")?;
+    let after = &line[plus + 2..];
+    let end = after.find(' ').unwrap_or(after.len());
+    let range = &after[..end];
+    let mut parts = range.split(',');
+    let start: u32 = parts.next()?.parse().ok()?;
+    let count: u32 = match parts.next() {
+        Some(s) => s.parse().ok()?,
+        None => 1,
+    };
+    if count == 0 {
+        Some(HunkRange {
+            start,
+            end: start,
+            is_deletion: true,
+        })
+    } else {
+        Some(HunkRange {
+            start,
+            end: start.saturating_add(count.saturating_sub(1)),
+            is_deletion: false,
+        })
+    }
+}
+
+fn hunk_touches_range(hunk: HunkRange, span_start: u32, span_end: u32) -> bool {
+    if hunk.is_deletion {
+        hunk.start >= span_start && hunk.start < span_end
+    } else {
+        hunk.start <= span_end && hunk.end >= span_start
+    }
+}
+
+fn is_trackable_pr_node(node_type: codegraph::NodeType) -> bool {
+    matches!(
+        node_type,
+        codegraph::NodeType::Function
+            | codegraph::NodeType::Class
+            | codegraph::NodeType::Type
+            | codegraph::NodeType::Interface
+            | codegraph::NodeType::Variable
+    )
+}
+
+fn signature_span_end(line_start: u32, line_end: u32, signature: Option<&str>) -> u32 {
+    let effective_end = line_end.max(line_start);
+    if let Some(sig) = signature {
+        let trimmed = sig.trim();
+        if !trimmed.is_empty() {
+            let sig_lines = trimmed.lines().count() as u32;
+            if sig_lines > 1 {
+                return line_start.saturating_add(sig_lines - 1).min(effective_end);
+            }
+            if trimmed.ends_with('{')
+                || trimmed.ends_with('}')
+                || trimmed.ends_with(';')
+                || trimmed.ends_with(':')
+            {
+                return line_start;
+            }
+        }
+    }
+    line_start.saturating_add(3).min(effective_end)
+}
+
+fn has_dir_segment(path: &str, dir: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let cmp = if cfg!(windows) || has_windows_drive_prefix(&norm) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    };
+    let dir_cmp = dir.to_ascii_lowercase();
+    let prefix = format!("{dir_cmp}/");
+    let infix = format!("/{dir_cmp}/");
+    cmp.starts_with(&prefix) || cmp.contains(&infix)
+}
+
+fn is_exercising_path(path: &str) -> bool {
+    has_dir_segment(path, "examples") || has_dir_segment(path, "benches")
+}
+
+fn is_test_rel_path(path: &str) -> bool {
+    if has_dir_segment(path, "tests") {
+        return true;
+    }
+    let norm = path.replace('\\', "/");
+    if norm.starts_with("test_") || norm.contains("/test_") {
+        return true;
+    }
+    let file = norm.rsplit('/').next().unwrap_or("");
+    if ["_test.", ".test.", "_spec.", ".spec."]
+        .iter()
+        .any(|marker| file.contains(marker))
+    {
+        return true;
+    }
+    let stem = file.split('.').next().unwrap_or("");
+    stem.ends_with("Test") || stem.ends_with("Tests")
+}
+
+fn affected_module_from_path(file: &str) -> Option<String> {
+    let mut norm = file.trim().replace('\\', "/");
+    if let Some(rest) = norm.strip_prefix("//?/UNC/") {
+        norm = format!("//{rest}");
+    } else if let Some(rest) = norm.strip_prefix("//?/") {
+        norm = rest.to_string();
+    }
+    let (parent, _) = norm.trim_end_matches('/').rsplit_once('/')?;
+    if parent.is_empty() {
+        return Some("/".to_string());
+    }
+    let segs: Vec<&str> = parent.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return None;
+    }
+    let start = segs.len().saturating_sub(3);
+    Some(segs[start..].join("/"))
+}
+
+const PR_CALL_EDGE_TYPES: [codegraph::EdgeType; 4] = [
+    codegraph::EdgeType::Calls,
+    codegraph::EdgeType::Invokes,
+    codegraph::EdgeType::Instantiates,
+    codegraph::EdgeType::RuntimeCalls,
+];
+
+fn incoming_call_neighbors(
+    graph: &codegraph::CodeGraph,
+    node_id: codegraph::NodeId,
+) -> Vec<codegraph::NodeId> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for edge_type in PR_CALL_EDGE_TYPES {
+        if let Ok(neighbors) =
+            graph.get_neighbors_by_edge_type(node_id, codegraph::Direction::Incoming, edge_type)
+        {
+            for nid in neighbors {
+                if seen.insert(nid) {
+                    out.push(nid);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn dedup_tests_by_path_and_name(tests: Vec<Value>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    tests
+        .into_iter()
+        .filter(|t| {
+            let path = t["file"].as_str().map(normalize_pr_path).unwrap_or_default();
+            let name = t["test"].as_str().unwrap_or("").to_string();
+            seen.insert((path, name))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod quarantine_tests {
     use super::McpBackend;
@@ -5164,5 +5766,401 @@ mod quarantine_tests {
             "current generation must survive the sweep"
         );
         assert!(tmp.path().join("graph.db.notagen").exists());
+    }
+}
+
+#[cfg(test)]
+mod vector_engine_attachment_tests {
+    use super::McpBackend;
+    use crate::ai_query::QueryEngine;
+    use crate::index_state::IndexState;
+    use crate::indexer::Indexer;
+    use crate::memory::MemoryManager;
+    use crate::parser_registry::ParserRegistry;
+    use codegraph::CodeGraph;
+    use codegraph_memory::{EmbeddingBackend, VectorEngine};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, RwLock};
+
+    fn write_synthetic_static_model(dir: &Path) {
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"normalize":true,"hidden_dim":4}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"WhitespaceSplit"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"<unk>":0,"hello":1},"unk_token":"<unk>"}}"#,
+        )
+        .unwrap();
+
+        let header = br#"{"embeddings":{"dtype":"F32","shape":[2,4],"data_offsets":[0,32]}}"#;
+        let weights: [f32; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut safetensors = Vec::with_capacity(8 + header.len() + 32);
+        safetensors.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        safetensors.extend_from_slice(header);
+        for value in weights {
+            safetensors.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(dir.join("model.safetensors"), safetensors).unwrap();
+    }
+
+    fn ephemeral_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("codegraph-harness-")
+            .tempdir()
+            .unwrap()
+    }
+
+    fn create_ephemeral_backend(
+        workspace: PathBuf,
+        model_dir: &Path,
+        graph_only: bool,
+    ) -> McpBackend {
+        let graph = Arc::new(RwLock::new(
+            CodeGraph::in_memory().expect("in-memory graph"),
+        ));
+        let query_engine = Arc::new(QueryEngine::new(Arc::clone(&graph)));
+        let parsers = Arc::new(ParserRegistry::new());
+        let slug = "codegraph-harness-vector-attach".to_string();
+        let index_state = Arc::new(Mutex::new(IndexState::for_workspace(&slug, &workspace)));
+        let indexer = Arc::new(Indexer::new(Arc::clone(&parsers), Arc::clone(&index_state)));
+        let memory_manager = Arc::new(MemoryManager::with_model(
+            None,
+            EmbeddingBackend::Static(model_dir.to_path_buf()),
+        ));
+
+        McpBackend {
+            query_engine,
+            graph,
+            parsers,
+            memory_manager,
+            workspace_folders: vec![workspace],
+            project_slug: slug,
+            exclude_dirs: vec![],
+            max_files: 100,
+            indexer,
+            index_state,
+            graph_only,
+        }
+    }
+
+    #[tokio::test]
+    async fn index_workspace_empty_attaches_vector_engine() {
+        let ws = ephemeral_tempdir();
+        let model_dir = ephemeral_tempdir();
+        write_synthetic_static_model(model_dir.path());
+        let vec_engine =
+            Arc::new(VectorEngine::with_static_model(model_dir.path()).expect("load static model"));
+
+        let backend = create_ephemeral_backend(ws.path().to_path_buf(), model_dir.path(), false);
+        backend.memory_manager.set_engine(vec_engine).await;
+        assert!(!backend.query_engine.has_vector_engine().await);
+
+        let (total, parsed) = backend.index_workspace().await;
+        assert_eq!((total, parsed), (0, 0));
+        assert!(
+            backend.query_engine.has_vector_engine().await,
+            "empty workspace startup must still attach VectorEngine to QueryEngine"
+        );
+    }
+
+    #[tokio::test]
+    async fn index_workspace_graph_only_does_not_attach_vector_engine() {
+        let ws = ephemeral_tempdir();
+        let model_dir = ephemeral_tempdir();
+        write_synthetic_static_model(model_dir.path());
+        let vec_engine =
+            Arc::new(VectorEngine::with_static_model(model_dir.path()).expect("load static model"));
+
+        let backend = create_ephemeral_backend(ws.path().to_path_buf(), model_dir.path(), true);
+        backend.memory_manager.set_engine(vec_engine).await;
+
+        let (total, parsed) = backend.index_workspace().await;
+        assert_eq!((total, parsed), (0, 0));
+        assert!(!backend.query_engine.has_vector_engine().await);
+    }
+
+    #[tokio::test]
+    async fn add_directory_to_index_attaches_vector_engine_and_embeds() {
+        let ws = ephemeral_tempdir();
+        let extra = ephemeral_tempdir();
+        let model_dir = ephemeral_tempdir();
+        write_synthetic_static_model(model_dir.path());
+        std::fs::write(
+            extra.path().join("sample.rs"),
+            "pub fn hello_world() -> i32 { 42 }\n",
+        )
+        .unwrap();
+
+        let vec_engine =
+            Arc::new(VectorEngine::with_static_model(model_dir.path()).expect("load static model"));
+        let backend = create_ephemeral_backend(ws.path().to_path_buf(), model_dir.path(), false);
+        backend.memory_manager.set_engine(vec_engine).await;
+        assert!(!backend.query_engine.has_vector_engine().await);
+
+        let count = backend.add_directory_to_index(extra.path(), true).await;
+        assert_eq!(count, 1);
+        assert!(backend.query_engine.has_vector_engine().await);
+        assert!(
+            backend.query_engine.are_embeddings_ready(),
+            "add_directory_to_index(embed=true) must populate symbol vectors"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_files_to_index_attaches_vector_engine_and_embeds() {
+        let ws = ephemeral_tempdir();
+        let model_dir = ephemeral_tempdir();
+        write_synthetic_static_model(model_dir.path());
+        let file_path = ws.path().join("sample.rs");
+        std::fs::write(&file_path, "pub fn hello_file() -> i32 { 7 }\n").unwrap();
+
+        let vec_engine =
+            Arc::new(VectorEngine::with_static_model(model_dir.path()).expect("load static model"));
+        let backend = create_ephemeral_backend(ws.path().to_path_buf(), model_dir.path(), false);
+        backend.memory_manager.set_engine(vec_engine).await;
+        assert!(!backend.query_engine.has_vector_engine().await);
+
+        let (indexed, failed) = backend.add_files_to_index(&[file_path]).await;
+        assert_eq!((indexed, failed), (1, 0));
+        assert!(backend.query_engine.has_vector_engine().await);
+        assert!(
+            backend.query_engine.are_embeddings_ready(),
+            "add_files_to_index must populate symbol vectors when not graph_only"
+        );
+    }
+
+    #[test]
+    fn parse_file_uri_or_path_handles_windows_and_percent_encoding() {
+        use super::parse_file_uri_or_path;
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                parse_file_uri_or_path("file:///C:/Voice%20agent/src"),
+                Some(PathBuf::from(r"C:\Voice agent\src"))
+            );
+            assert_eq!(
+                parse_file_uri_or_path("file:///C:/Voice agent/src"),
+                Some(PathBuf::from(r"C:\Voice agent\src"))
+            );
+            assert_eq!(
+                parse_file_uri_or_path("file:///c%3A/go/repo"),
+                Some(PathBuf::from(r"c:\go\repo"))
+            );
+            assert_eq!(
+                parse_file_uri_or_path(r"C:\go\repo"),
+                Some(PathBuf::from(r"C:\go\repo"))
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                parse_file_uri_or_path("file:///home/user/my%20repo"),
+                Some(PathBuf::from("/home/user/my repo"))
+            );
+        }
+        assert_eq!(parse_file_uri_or_path("   "), None);
+    }
+
+    #[tokio::test]
+    async fn allow_tools_filters_tools_list() {
+        use super::McpServer;
+        let ws = ephemeral_tempdir();
+        let server = McpServer::new(
+            vec![ws.path().to_path_buf()],
+            vec![],
+            100,
+            codegraph_memory::EmbeddingBackend::parse("static"),
+            true,
+        )
+        .with_graph_only(true)
+        .with_allow_tools([
+            "codegraph_symbol_search".to_string(),
+            "codegraph_get_callers".to_string(),
+        ]);
+
+        let resp = server.handle_tools_list(Some(serde_json::json!(1))).await;
+        let tools = resp
+            .result
+            .unwrap()
+            .get("tools")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"codegraph_symbol_search"));
+        assert!(names.contains(&"codegraph_get_callers"));
+    }
+}
+
+#[cfg(test)]
+mod pr_context_tests {
+    use super::{
+        affected_module_from_path, dedup_tests_by_path_and_name, hunk_touches_range,
+        is_exercising_path, is_test_rel_path, is_trackable_pr_node, join_and_normalize_pr_path,
+        normalize_pr_path, parse_hunk_new_range, signature_span_end, HunkRange,
+    };
+    use codegraph::NodeType;
+    use serde_json::json;
+
+    #[test]
+    fn path_normalization_handles_windows_verbatim_and_slashes() {
+        assert_eq!(
+            normalize_pr_path(r"\\?\C:\Tools\CodeGraph\src\Foo.rs"),
+            "c:/tools/codegraph/src/foo.rs"
+        );
+        assert_eq!(
+            normalize_pr_path(r"C:\Tools\CodeGraph\\src/Foo.rs\"),
+            "c:/tools/codegraph/src/foo.rs"
+        );
+        assert_eq!(
+            join_and_normalize_pr_path(r"\\?\C:\Repo", "src/lib.rs"),
+            "c:/repo/src/lib.rs"
+        );
+        assert_eq!(
+            join_and_normalize_pr_path(".", "./src/lib.rs"),
+            "src/lib.rs"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            normalize_pr_path(r"\\?\UNC\Server\Share\Repo\a.rs"),
+            "//server/share/repo/a.rs"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            normalize_pr_path(r"\\?\UNC\Server\Share\Repo\a.rs"),
+            "//Server/Share/Repo/a.rs"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            normalize_pr_path("/home/User/Repo/src/Foo.rs"),
+            "/home/User/Repo/src/Foo.rs"
+        );
+    }
+
+    #[test]
+    fn hunk_range_math_avoids_off_by_one_and_handles_deletions() {
+        let single = parse_hunk_new_range("@@ -10,1 +10,1 @@").unwrap();
+        assert_eq!(
+            single,
+            HunkRange {
+                start: 10,
+                end: 10,
+                is_deletion: false,
+            }
+        );
+        assert!(hunk_touches_range(single, 10, 10));
+        assert!(!hunk_touches_range(single, 11, 15));
+
+        let omitted = parse_hunk_new_range("@@ -5 +7 @@ fn add(a + b)").unwrap();
+        assert_eq!(
+            omitted,
+            HunkRange {
+                start: 7,
+                end: 7,
+                is_deletion: false,
+            }
+        );
+
+        let multi = parse_hunk_new_range("@@ -1,2 +20,3 @@").unwrap();
+        assert_eq!(
+            multi,
+            HunkRange {
+                start: 20,
+                end: 22,
+                is_deletion: false,
+            }
+        );
+        assert!(hunk_touches_range(multi, 22, 30));
+        assert!(!hunk_touches_range(multi, 23, 30));
+
+        let del = parse_hunk_new_range("@@ -4,3 +3,0 @@").unwrap();
+        assert_eq!(
+            del,
+            HunkRange {
+                start: 3,
+                end: 3,
+                is_deletion: true,
+            }
+        );
+        // Deletion strictly inside 1..=5 matches, while adjacent 1..=3 and 4..=6 do not.
+        assert!(hunk_touches_range(del, 1, 5));
+        assert!(!hunk_touches_range(del, 1, 3));
+        assert!(!hunk_touches_range(del, 4, 6));
+
+        let del_top = parse_hunk_new_range("@@ -1,2 +0,0 @@").unwrap();
+        assert!(!hunk_touches_range(del_top, 1, 5));
+    }
+
+    #[test]
+    fn signature_span_handles_multiline_and_singleline_headers() {
+        assert_eq!(signature_span_end(1, 5, Some("pub fn f(a: i32) {")), 1);
+        assert_eq!(signature_span_end(1, 6, Some("pub fn f(")), 4);
+        assert_eq!(
+            signature_span_end(10, 20, Some("pub fn f(\n    a: i32,\n) -> i32 {")),
+            12
+        );
+        assert_eq!(signature_span_end(10, 12, None), 12);
+    }
+
+    #[test]
+    fn top_level_tests_examples_benches_and_affected_modules() {
+        assert!(is_test_rel_path("tests/integration.rs"));
+        assert!(is_test_rel_path(r"tests\integration.rs"));
+        assert!(is_test_rel_path("crates/a/tests/foo.rs"));
+        assert!(is_test_rel_path(r"C:\repo\TESTS\foo.rs"));
+        assert!(is_test_rel_path("src/foo_test.go"));
+        assert!(!is_test_rel_path("src/contest.rs"));
+        assert!(!is_test_rel_path("my_tests/helper.rs"));
+
+        assert!(is_exercising_path("examples/demo.rs"));
+        assert!(is_exercising_path(r"examples\demo.rs"));
+        assert!(is_exercising_path("benches/perf.rs"));
+        assert!(is_exercising_path(r"C:\repo\benches\perf.rs"));
+        assert!(!is_exercising_path("src/my_examples/demo.rs"));
+
+        assert_eq!(
+            affected_module_from_path(r"C:\repo\crates\server\src\mcp\server.rs").as_deref(),
+            Some("server/src/mcp")
+        );
+        assert_eq!(
+            affected_module_from_path(r"\\?\C:\repo\src\lib.rs").as_deref(),
+            Some("C:/repo/src")
+        );
+        assert_eq!(
+            affected_module_from_path("src/mcp/server.rs").as_deref(),
+            Some("src/mcp")
+        );
+    }
+
+    #[test]
+    fn dedup_tests_preserves_same_name_across_files() {
+        let deduped = dedup_tests_by_path_and_name(vec![
+            json!({"test": "handles_empty", "file": r"C:\repo\tests\a.rs", "covers": "f1"}),
+            json!({"test": "handles_empty", "file": "c:/repo/tests/a.rs", "covers": "f2"}),
+            json!({"test": "handles_empty", "file": r"C:\repo\tests\b.rs", "covers": "f1"}),
+        ]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0]["file"], r"C:\repo\tests\a.rs");
+        assert_eq!(deduped[1]["file"], r"C:\repo\tests\b.rs");
+    }
+
+    #[test]
+    fn trackable_pr_node_types_match_expected_variants() {
+        assert!(is_trackable_pr_node(NodeType::Function));
+        assert!(is_trackable_pr_node(NodeType::Class));
+        assert!(is_trackable_pr_node(NodeType::Type));
+        assert!(is_trackable_pr_node(NodeType::Interface));
+        assert!(is_trackable_pr_node(NodeType::Variable));
+        assert!(!is_trackable_pr_node(NodeType::CodeFile));
+        assert!(!is_trackable_pr_node(NodeType::Module));
+        assert!(!is_trackable_pr_node(NodeType::Generic));
     }
 }

@@ -67,7 +67,12 @@ impl<'a> TomlVisitor<'a> {
                 "table" => self.start_table(*child),
                 "table_array_element" => self.start_table_array(*child),
                 "pair" => {
-                    let end = child.end_position().row + 1;
+                    let end_pos = child.end_position();
+                    let end = if end_pos.column == 0 && end_pos.row > child.start_position().row {
+                        end_pos.row
+                    } else {
+                        end_pos.row + 1
+                    };
                     // Update section end if this pair extends it
                     if self.current_section.is_some() && end > self.current_section_end {
                         self.current_section_end = end;
@@ -80,7 +85,12 @@ impl<'a> TomlVisitor<'a> {
         }
 
         // Flush the final section
-        let doc_end = node.end_position().row + 1;
+        let doc_end_pos = node.end_position();
+        let doc_end = if doc_end_pos.column == 0 && doc_end_pos.row > node.start_position().row {
+            doc_end_pos.row
+        } else {
+            doc_end_pos.row + 1
+        };
         self.flush_section(doc_end);
     }
 
@@ -122,7 +132,12 @@ impl<'a> TomlVisitor<'a> {
     /// Visit a `key = value` pair.
     fn visit_pair(&mut self, node: Node, parent_section: Option<String>) {
         let start_line = node.start_position().row + 1;
-        let end_line = node.end_position().row + 1;
+        let end_pos = node.end_position();
+        let end_line = if end_pos.column == 0 && end_pos.row > node.start_position().row {
+            end_pos.row
+        } else {
+            end_pos.row + 1
+        };
 
         // Collect children to find key and value
         let children: Vec<Node> = {

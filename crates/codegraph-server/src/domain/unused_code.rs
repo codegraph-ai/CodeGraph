@@ -6,6 +6,10 @@
 //! This module contains the domain logic for finding unused code symbols.
 //! It has no dependency on tower-lsp, MCP protocol types, or serde_json::Value.
 
+// Kept for the pro `find_unused_code` tool (see `mcp/tools.rs:1738`);
+// community builds only call helpers such as `is_test_node`.
+#![allow(dead_code)]
+
 use crate::ai_query::QueryEngine;
 use crate::domain::node_props;
 use codegraph::{CodeGraph, NodeId, NodeType};
@@ -38,7 +42,13 @@ pub(crate) struct FindUnusedCodeResult {
     pub total_checked: usize,
     pub scope: String,
     pub min_confidence: f64,
+    /// Whether workspace/module scanning stopped early at the node cap.
+    pub truncated: bool,
+    /// Number of scope-matched nodes scanned before test filtering.
+    pub scanned_nodes: usize,
 }
+
+const MAX_WORKSPACE_NODES: usize = 2000;
 
 // ==========================================
 // Core Domain Function
@@ -55,36 +65,50 @@ pub(crate) async fn find_unused_code(
     params: FindUnusedCodeParams,
 ) -> FindUnusedCodeResult {
     // Collect candidate nodes based on scope / path
-    let mut nodes_to_check: Vec<NodeId> = if let Some(ref path) = params.path {
-        graph
-            .query()
-            .property("path", path.as_str())
-            .execute()
-            .unwrap_or_default()
-    } else if params.scope == "workspace" || params.scope == "module" {
-        let mut all = Vec::new();
-        for node_type in &[
-            NodeType::Function,
-            NodeType::Class,
-            NodeType::Variable,
-            NodeType::Type,
-            NodeType::Interface,
-        ] {
-            if let Ok(ids) = graph.query().node_type(*node_type).execute() {
-                all.extend(ids);
+    let (mut nodes_to_check, truncated, scanned_nodes): (Vec<NodeId>, bool, usize) =
+        if let Some(ref path) = params.path {
+            let norm_target = normalize_path(path);
+            let mut matched: Vec<NodeId> = graph
+                .iter_nodes()
+                .filter_map(|(id, node)| {
+                    if normalize_path(node_props::path(node)) == norm_target {
+                        Some(id)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            matched.sort_unstable();
+            let count = matched.len();
+            (matched, false, count)
+        } else if params.scope == "workspace" || params.scope == "module" {
+            let mut all = Vec::new();
+            for node_type in &[
+                NodeType::Function,
+                NodeType::Class,
+                NodeType::Variable,
+                NodeType::Type,
+                NodeType::Interface,
+            ] {
+                if let Ok(ids) = graph.query().node_type(*node_type).execute() {
+                    all.extend(ids);
+                }
             }
-        }
-        // Exclude build output directories to avoid counting compiled duplicates
-        all.retain(|&node_id| {
-            graph
-                .get_node(node_id)
-                .map(|node| !is_build_output_path(node_props::path(node)))
-                .unwrap_or(true)
-        });
-        all.into_iter().take(2000).collect()
-    } else {
-        vec![]
-    };
+            // Exclude build output directories to avoid counting compiled duplicates
+            all.retain(|&node_id| {
+                graph
+                    .get_node(node_id)
+                    .map(|node| !is_build_output_path(node_props::path(node)))
+                    .unwrap_or(true)
+            });
+            all.sort_unstable();
+            let is_truncated = all.len() > MAX_WORKSPACE_NODES;
+            all.truncate(MAX_WORKSPACE_NODES);
+            let scanned = all.len();
+            (all, is_truncated, scanned)
+        } else {
+            (vec![], false, 0)
+        };
 
     // When include_tests is false, filter out test nodes from the candidate set
     if !params.include_tests {
@@ -152,17 +176,19 @@ pub(crate) async fn find_unused_code(
                 continue;
             }
 
-            // Struct/class-used-via-methods: if a struct has child methods
+            // Struct/class/interface-used-via-methods: if a type has child methods
             // (via Contains edges) that have callers, OR if sibling functions
-            // in the same file are called, the struct itself is in use
-            if matches!(node.node_type, NodeType::Class | NodeType::Type)
-                && (has_called_child_methods(graph, node_id)
-                    || has_active_same_file_functions(graph, node_id))
+            // in the same file are called, the type itself is in use
+            if matches!(
+                node.node_type,
+                NodeType::Class | NodeType::Type | NodeType::Interface
+            ) && (has_called_child_methods(graph, node_id, params.include_tests)
+                || has_active_same_file_functions(graph, node_id, params.include_tests))
             {
                 continue;
             }
 
-            // Check for usage edges (excluding structural Contains/Defines edges)
+            // Check for usage edges (excluding structural Contains/Defines/Imports edges)
             let has_usage_edge = graph
                 .get_neighbors(node_id, codegraph::Direction::Incoming)
                 .map(|neighbors| {
@@ -190,7 +216,7 @@ pub(crate) async fn find_unused_code(
                                                 | codegraph::EdgeType::Instantiates
                                                 | codegraph::EdgeType::Extends
                                                 | codegraph::EdgeType::Implements
-                                                | codegraph::EdgeType::Imports
+                                                | codegraph::EdgeType::RuntimeCalls
                                         )
                                     })
                                     .unwrap_or(false)
@@ -223,6 +249,8 @@ pub(crate) async fn find_unused_code(
         total_checked,
         scope: params.scope,
         min_confidence: params.confidence,
+        truncated,
+        scanned_nodes,
     }
 }
 
@@ -231,68 +259,72 @@ pub(crate) async fn find_unused_code(
 // ==========================================
 
 /// Check if a node is a test function or lives in a test file.
+/// Delegates to `node_props::is_test_like` and additionally recognizes anchored
+/// `test/` and `__tests__/` directory segments generated by
+/// `generate_test_path_patterns`.
 pub(crate) fn is_test_node(node: &codegraph::Node) -> bool {
-    // Check is_test property (set by Rust parser for #[test] functions)
-    if node.properties.get_bool("is_test").unwrap_or(false) {
+    if node_props::is_test_like(node) {
         return true;
     }
-
-    let name = node_props::name(node);
-    let path = node_props::path(node);
-
-    let name_is_test = name.starts_with("test_")
-        || name.ends_with("_test")
-        || name.contains("test ")
-        || name.starts_with("Test");
-
-    let path_is_test = path.contains("/test")
-        || path.contains("/tests")
-        || path.contains("\\test")
-        || path.contains("\\tests")
-        || path.contains(".test.")
-        || path.contains(".spec.")
-        || path.contains("_test.");
-
-    name_is_test || path_is_test
+    let norm_path = normalize_path(node_props::path(node));
+    if let Some((dir, _file)) = norm_path.rsplit_once('/') {
+        return dir
+            .split('/')
+            .any(|seg| matches!(seg, "test" | "__tests__"));
+    }
+    false
 }
 
 /// Generate candidate test file paths for a source file.
 /// Given `/src/foo.ts`, generates patterns like `/src/foo.test.ts`, `/src/foo.spec.ts`,
 /// `/src/tests/foo.ts`, `/src/__tests__/foo.ts`, `/src/foo_test.rs`, etc.
+/// Path separators are normalized to `/`.
 pub(crate) fn generate_test_path_patterns(source_path: &str) -> Vec<String> {
-    let path = std::path::Path::new(source_path);
-    let stem = match path.file_stem().and_then(|s| s.to_str()) {
-        Some(s) => s,
-        None => return vec![],
+    let normalized = normalize_path(source_path);
+    let (dir, filename) = match normalized.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", normalized.as_str()),
     };
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let dir = path
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let (stem, ext) = match filename.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, e),
+        _ => return vec![],
+    };
 
-    let mut patterns = Vec::new();
+    let join = |rel: &str| {
+        if dir.is_empty() {
+            if normalized.starts_with('/') {
+                format!("/{rel}")
+            } else {
+                rel.to_string()
+            }
+        } else {
+            format!("{dir}/{rel}")
+        }
+    };
 
-    if !ext.is_empty() {
+    vec![
         // Adjacent test files: foo.test.ts, foo.spec.ts
-        patterns.push(format!("{dir}/{stem}.test.{ext}"));
-        patterns.push(format!("{dir}/{stem}.spec.{ext}"));
+        join(&format!("{stem}.test.{ext}")),
+        join(&format!("{stem}.spec.{ext}")),
         // Rust/Go convention: foo_test.rs
-        patterns.push(format!("{dir}/{stem}_test.{ext}"));
+        join(&format!("{stem}_test.{ext}")),
         // Subdirectory conventions: tests/foo.ts, __tests__/foo.ts, test/foo.ts
-        patterns.push(format!("{dir}/tests/{stem}.{ext}"));
-        patterns.push(format!("{dir}/__tests__/{stem}.{ext}"));
-        patterns.push(format!("{dir}/test/{stem}.{ext}"));
+        join(&format!("tests/{stem}.{ext}")),
+        join(&format!("__tests__/{stem}.{ext}")),
+        join(&format!("test/{stem}.{ext}")),
         // Test file with _test suffix in subdirectory
-        patterns.push(format!("{dir}/tests/{stem}_test.{ext}"));
-    }
-
-    patterns
+        join(&format!("tests/{stem}_test.{ext}")),
+    ]
 }
 
 // ==========================================
 // Private Helpers
 // ==========================================
+
+/// Normalize path separators for cross-platform matching.
+fn normalize_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
 
 /// Check if a path is inside a build output directory.
 fn is_build_output_path(path: &str) -> bool {
@@ -301,8 +333,8 @@ fn is_build_output_path(path: &str) -> bool {
         .any(|component| EXCLUDED_DIRS.contains(&component))
 }
 
-/// Check if a struct/class has child methods (via Contains edges) that are called.
-fn has_called_child_methods(graph: &CodeGraph, node_id: NodeId) -> bool {
+/// Check if a struct/class/interface has child methods (via Contains edges) that are called.
+fn has_called_child_methods(graph: &CodeGraph, node_id: NodeId, include_tests: bool) -> bool {
     let children = match graph.get_neighbors(node_id, codegraph::Direction::Outgoing) {
         Ok(c) => c,
         Err(_) => return false,
@@ -325,9 +357,20 @@ fn has_called_child_methods(graph: &CodeGraph, node_id: NodeId) -> bool {
             if child.node_type != NodeType::Function {
                 continue;
             }
+            if !include_tests && is_test_node(child) {
+                continue;
+            }
         }
         if let Ok(neighbors) = graph.get_neighbors(child_id, codegraph::Direction::Incoming) {
             for &neighbor_id in &neighbors {
+                if !include_tests
+                    && graph
+                        .get_node(neighbor_id)
+                        .map(is_test_node)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
                 let has_call = graph
                     .get_edges_between(neighbor_id, child_id)
                     .unwrap_or_default()
@@ -347,30 +390,51 @@ fn has_called_child_methods(graph: &CodeGraph, node_id: NodeId) -> bool {
     false
 }
 
-/// Check if a struct/class shares its file with functions that have callers.
-fn has_active_same_file_functions(graph: &CodeGraph, node_id: NodeId) -> bool {
+/// Check if a struct/class/interface shares its file with functions that have callers.
+fn has_active_same_file_functions(
+    graph: &CodeGraph,
+    node_id: NodeId,
+    include_tests: bool,
+) -> bool {
     let path = match graph.get_node(node_id) {
         Ok(n) => {
-            let p = node_props::path(n).to_string();
+            let p = node_props::path(n);
             if p.is_empty() {
                 return false;
             }
-            p
+            normalize_path(p)
         }
         Err(_) => return false,
     };
-    let file_functions = graph
-        .query()
-        .node_type(NodeType::Function)
-        .property("path", path)
-        .execute()
-        .unwrap_or_default();
-    for &func_id in &file_functions {
+    let file_functions: Vec<NodeId> = graph
+        .iter_nodes()
+        .filter_map(|(id, node)| {
+            if node.node_type == NodeType::Function
+                && normalize_path(node_props::path(node)) == path
+            {
+                if !include_tests && is_test_node(node) {
+                    return None;
+                }
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for func_id in file_functions {
         if func_id == node_id {
             continue;
         }
         if let Ok(neighbors) = graph.get_neighbors(func_id, codegraph::Direction::Incoming) {
             for &neighbor_id in &neighbors {
+                if !include_tests
+                    && graph
+                        .get_node(neighbor_id)
+                        .map(is_test_node)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
                 let has_call = graph
                     .get_edges_between(neighbor_id, func_id)
                     .unwrap_or_default()
@@ -570,4 +634,314 @@ fn compute_unused_confidence(name: &str, is_exported: bool, _node: &codegraph::N
 
     // Private/unexported symbols with no callers — very likely unused
     0.9
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codegraph::{EdgeType, PropertyMap};
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    fn make_node(name: &str, path: &str) -> codegraph::Node {
+        codegraph::Node {
+            id: 1,
+            node_type: NodeType::Function,
+            properties: PropertyMap::new()
+                .with("name", name)
+                .with("path", path),
+        }
+    }
+
+    async fn build_engine(graph: CodeGraph) -> (Arc<RwLock<CodeGraph>>, QueryEngine) {
+        let graph = Arc::new(RwLock::new(graph));
+        let engine = QueryEngine::new(Arc::clone(&graph));
+        engine.build_indexes().await;
+        (graph, engine)
+    }
+
+    #[test]
+    fn is_test_node_precision_and_path_patterns() {
+        assert!(!is_test_node(&make_node("helper", "/src/testing/helper.rs")));
+        assert!(!is_test_node(&make_node("TestConfig", "/src/lib.rs")));
+        assert!(!is_test_node(&make_node("test helper", "/src/lib.rs")));
+        assert!(!is_test_node(&make_node("regular_fn", "/src/lib.rs")));
+
+        // Delegated to `node_props::is_test_like`, which intentionally matches `/test_`
+        // (see `node_props.rs:158-160, 200, 207` for `test_*.py` / `test_helpers.rs`).
+        assert!(is_test_node(&make_node("helper", "/src/test_utils.rs")));
+
+        assert!(is_test_node(&make_node("test_something", "/src/lib.rs")));
+        assert!(is_test_node(&make_node("something", "/project/tests/my_test.rs")));
+        assert!(is_test_node(&make_node("helper", "/src/test/helper.rs")));
+        assert!(is_test_node(&make_node("helper", r"C:\repo\src\__tests__\helper.ts")));
+
+        let patterns = generate_test_path_patterns(r"C:\repo\src\foo.ts");
+        assert!(patterns.contains(&"C:/repo/src/foo.test.ts".to_string()));
+        assert!(patterns.contains(&"C:/repo/src/tests/foo.ts".to_string()));
+        assert!(patterns.contains(&"C:/repo/src/__tests__/foo.ts".to_string()));
+        assert!(patterns.contains(&"C:/repo/src/test/foo.ts".to_string()));
+        assert!(patterns.iter().all(|p| !p.contains('\\')));
+    }
+
+    #[tokio::test]
+    async fn include_tests_honored_for_methods_and_same_file_functions() {
+        let mut g = CodeGraph::in_memory().unwrap();
+        let cls = g
+            .add_node(
+                NodeType::Class,
+                PropertyMap::new()
+                    .with("name", "MyClass")
+                    .with("path", "/src/cls.rs")
+                    .with("is_public", false),
+            )
+            .unwrap();
+        let cls_method = g
+            .add_node(
+                NodeType::Function,
+                PropertyMap::new()
+                    .with("name", "run_cls")
+                    .with("path", "/src/cls.rs")
+                    .with("is_public", false),
+            )
+            .unwrap();
+        let test_cls = g
+            .add_node(
+                NodeType::Function,
+                PropertyMap::new()
+                    .with("name", "test_cls")
+                    .with("path", "/tests/cls.rs"),
+            )
+            .unwrap();
+        g.add_edge(cls, cls_method, EdgeType::Contains, PropertyMap::new())
+            .unwrap();
+        g.add_edge(test_cls, cls_method, EdgeType::Calls, PropertyMap::new())
+            .unwrap();
+
+        let iface = g
+            .add_node(
+                NodeType::Interface,
+                PropertyMap::new()
+                    .with("name", "MyIface")
+                    .with("path", "/src/iface.rs")
+                    .with("is_public", false),
+            )
+            .unwrap();
+        let iface_method = g
+            .add_node(
+                NodeType::Function,
+                PropertyMap::new()
+                    .with("name", "run_iface")
+                    .with("path", "/src/iface.rs")
+                    .with("is_public", false),
+            )
+            .unwrap();
+        let test_iface = g
+            .add_node(
+                NodeType::Function,
+                PropertyMap::new()
+                    .with("name", "test_iface")
+                    .with("path", "/tests/iface.rs"),
+            )
+            .unwrap();
+        g.add_edge(iface, iface_method, EdgeType::Contains, PropertyMap::new())
+            .unwrap();
+        g.add_edge(test_iface, iface_method, EdgeType::Calls, PropertyMap::new())
+            .unwrap();
+
+        let _typ = g
+            .add_node(
+                NodeType::Type,
+                PropertyMap::new()
+                    .with("name", "MyType")
+                    .with("path", "/src/typ.rs")
+                    .with("is_public", false),
+            )
+            .unwrap();
+        let sibling_fn = g
+            .add_node(
+                NodeType::Function,
+                PropertyMap::new()
+                    .with("name", "sibling_fn")
+                    .with("path", "/src/typ.rs")
+                    .with("is_public", false),
+            )
+            .unwrap();
+        let test_typ = g
+            .add_node(
+                NodeType::Function,
+                PropertyMap::new()
+                    .with("name", "test_typ")
+                    .with("path", "/tests/typ.rs"),
+            )
+            .unwrap();
+        g.add_edge(test_typ, sibling_fn, EdgeType::Calls, PropertyMap::new())
+            .unwrap();
+
+        let (graph, engine) = build_engine(g).await;
+        let guard = graph.read().await;
+
+        let without_tests = find_unused_code(
+            &guard,
+            &engine,
+            FindUnusedCodeParams {
+                path: None,
+                scope: "workspace".to_string(),
+                include_tests: false,
+                confidence: 0.5,
+            },
+        )
+        .await;
+        let names_without: Vec<&str> = without_tests
+            .candidates
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert!(names_without.contains(&"MyClass"));
+        assert!(names_without.contains(&"MyIface"));
+        assert!(names_without.contains(&"MyType"));
+
+        let with_tests = find_unused_code(
+            &guard,
+            &engine,
+            FindUnusedCodeParams {
+                path: None,
+                scope: "workspace".to_string(),
+                include_tests: true,
+                confidence: 0.5,
+            },
+        )
+        .await;
+        let names_with: Vec<&str> = with_tests
+            .candidates
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert!(!names_with.contains(&"MyClass"));
+        assert!(!names_with.contains(&"MyIface"));
+        assert!(!names_with.contains(&"MyType"));
+    }
+
+    #[tokio::test]
+    async fn imports_edge_does_not_keep_symbol_alive_but_runtime_calls_does() {
+        let mut g = CodeGraph::in_memory().unwrap();
+        let file = g
+            .add_node(
+                NodeType::CodeFile,
+                PropertyMap::new().with("path", "/src/main.rs"),
+            )
+            .unwrap();
+        let imported_only = g
+            .add_node(
+                NodeType::Function,
+                PropertyMap::new()
+                    .with("name", "imported_only")
+                    .with("path", "/src/lib.rs")
+                    .with("is_public", false),
+            )
+            .unwrap();
+        let runtime_target = g
+            .add_node(
+                NodeType::Function,
+                PropertyMap::new()
+                    .with("name", "runtime_target")
+                    .with("path", "/src/lib.rs")
+                    .with("is_public", false),
+            )
+            .unwrap();
+        let prod_caller = g
+            .add_node(
+                NodeType::Function,
+                PropertyMap::new()
+                    .with("name", "prod_caller")
+                    .with("path", "/src/main.rs")
+                    .with("is_public", false),
+            )
+            .unwrap();
+        g.add_edge(file, imported_only, EdgeType::Imports, PropertyMap::new())
+            .unwrap();
+        g.add_edge(
+            prod_caller,
+            runtime_target,
+            EdgeType::RuntimeCalls,
+            PropertyMap::new(),
+        )
+        .unwrap();
+
+        let (graph, engine) = build_engine(g).await;
+        let guard = graph.read().await;
+
+        let res = find_unused_code(
+            &guard,
+            &engine,
+            FindUnusedCodeParams {
+                path: Some("/src/lib.rs".to_string()),
+                scope: "file".to_string(),
+                include_tests: false,
+                confidence: 0.5,
+            },
+        )
+        .await;
+        let names: Vec<&str> = res.candidates.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["imported_only"]);
+        assert!(!res.truncated);
+        assert_eq!(res.scanned_nodes, 2);
+    }
+
+    #[tokio::test]
+    async fn path_normalization_and_workspace_truncation_metadata() {
+        let mut g = CodeGraph::in_memory().unwrap();
+        g.add_node(
+            NodeType::Function,
+            PropertyMap::new()
+                .with("name", "win_fn")
+                .with("path", r"C:\repo\src\win.rs")
+                .with("is_public", false),
+        )
+        .unwrap();
+        for i in 0..2005 {
+            g.add_node(
+                NodeType::Function,
+                PropertyMap::new()
+                    .with("name", format!("bulk_fn_{i:04}"))
+                    .with("path", "/src/bulk.rs")
+                    .with("is_public", false),
+            )
+            .unwrap();
+        }
+
+        let (graph, engine) = build_engine(g).await;
+        let guard = graph.read().await;
+
+        let file_res = find_unused_code(
+            &guard,
+            &engine,
+            FindUnusedCodeParams {
+                path: Some("C:/repo/src/win.rs".to_string()),
+                scope: "file".to_string(),
+                include_tests: false,
+                confidence: 0.5,
+            },
+        )
+        .await;
+        assert_eq!(file_res.candidates.len(), 1);
+        assert_eq!(file_res.candidates[0].name, "win_fn");
+        assert!(!file_res.truncated);
+        assert_eq!(file_res.scanned_nodes, 1);
+
+        let ws_res = find_unused_code(
+            &guard,
+            &engine,
+            FindUnusedCodeParams {
+                path: None,
+                scope: "workspace".to_string(),
+                include_tests: false,
+                confidence: 0.5,
+            },
+        )
+        .await;
+        assert!(ws_res.truncated);
+        assert_eq!(ws_res.scanned_nodes, MAX_WORKSPACE_NODES);
+        assert_eq!(ws_res.total_checked, MAX_WORKSPACE_NODES);
+    }
 }

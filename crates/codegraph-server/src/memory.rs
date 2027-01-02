@@ -776,12 +776,20 @@ mod tests {
     #[test]
     fn test_project_data_dir_format() {
         // Uses a path that exists so canonicalize works
-        let dir = project_data_dir(Path::new("/tmp")).unwrap();
-        let dir_str = dir.to_string_lossy();
+        let tmp = std::env::temp_dir();
+        let dir = project_data_dir(&tmp).unwrap();
+        let dir_components: Vec<_> = dir
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect();
 
-        assert!(dir_str.contains(".codegraph/projects/"));
-        // Should end with slug containing "tmp" (or "private" on macOS due to canonicalize)
-        // and a 4-char hex suffix
+        assert!(
+            dir_components
+                .windows(2)
+                .any(|w| w[0] == ".codegraph" && w[1] == "projects"),
+            "expected .codegraph/projects in {dir:?}"
+        );
+        // Should end with slug containing <dir-name>-<4hex>
         let slug = dir.file_name().unwrap().to_string_lossy();
         // Slug format: <name>-<4hex>
         assert!(slug.len() >= 6, "slug too short: {slug}");

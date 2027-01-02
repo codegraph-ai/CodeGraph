@@ -6,7 +6,7 @@
 use codegraph_parser_api::{
     CallRelation, ClassEntity, ComplexityBuilder, ComplexityMetrics, Field, FunctionEntity,
     ImplementationRelation, ImportRelation, InheritanceRelation, Parameter, TraitEntity,
-    TypeReference, BODY_PREFIX_MAX_CHARS,
+    TypeReference,
     truncate_body_prefix,
 };
 use tree_sitter::Node;

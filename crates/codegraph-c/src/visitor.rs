@@ -11,7 +11,7 @@
 
 use codegraph_parser_api::{
     ClassEntity, ComplexityBuilder, ComplexityMetrics, Field, FunctionEntity, ImportRelation,
-    Parameter, BODY_PREFIX_MAX_CHARS,
+    Parameter,
     truncate_body_prefix,
 };
 use tree_sitter::Node;

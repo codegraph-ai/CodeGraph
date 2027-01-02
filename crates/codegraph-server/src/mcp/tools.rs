@@ -9,7 +9,7 @@
 use super::protocol::{PropertySchema, Tool, ToolInputSchema};
 use std::collections::HashMap;
 
-/// Scoped tool surface selector. The full 42-tool MCP surface is large
+/// Scoped tool surface selector. The full 43-tool MCP surface is large
 /// enough that agents pay non-trivial prompt-context cost listing them;
 /// a profile lets the user expose only the subset relevant to their
 /// session (memory-heavy notetaking, structural refactoring, etc.).
@@ -140,10 +140,11 @@ pub fn get_all_tools() -> Vec<Tool> {
         find_dead_imports_tool(),
         // Ops Struct Tools (1)
         find_implementors_tool(),
-        // Admin Tools (3)
+        // Admin Tools (4)
         reindex_workspace_tool(),
         index_files_tool(),
         index_directory_tool(),
+        prune_stale_indexes_tool(),
         // PR / Change Analysis (1)
         pr_context_tool(),
         // Docs Tools (7)
@@ -279,7 +280,7 @@ fn get_call_graph_tool() -> Tool {
     );
     properties.insert(
         "line".to_string(),
-        number_prop("Line number of the function (0-indexed)", None),
+        number_prop("Line number of the function (1-based)", None),
     );
     properties.insert(
         "depth".to_string(),
@@ -319,7 +320,7 @@ fn analyze_impact_tool() -> Tool {
     );
     properties.insert(
         "line".to_string(),
-        number_prop("Line number of the symbol (0-indexed)", None),
+        number_prop("Line number of the symbol (1-based)", None),
     );
     properties.insert(
         "changeType".to_string(),
@@ -356,7 +357,7 @@ fn get_ai_context_tool() -> Tool {
     );
     properties.insert(
         "line".to_string(),
-        number_prop("Line number (0-indexed)", None),
+        number_prop("Line number (1-based)", None),
     );
     properties.insert(
         "intent".to_string(),
@@ -392,7 +393,7 @@ fn get_edit_context_tool() -> Tool {
     );
     properties.insert(
         "line".to_string(),
-        number_prop("Line number being edited (0-indexed)", None),
+        number_prop("Line number being edited (1-based)", None),
     );
     properties.insert(
         "maxTokens".to_string(),
@@ -459,7 +460,7 @@ fn find_related_tests_tool() -> Tool {
     );
     properties.insert(
         "line".to_string(),
-        number_prop("Line number (0-indexed)", Some(0.0)),
+        number_prop("Line number (1-based)", Some(1.0)),
     );
     properties.insert(
         "limit".to_string(),
@@ -487,7 +488,7 @@ fn get_symbol_info_tool() -> Tool {
     );
     properties.insert(
         "line".to_string(),
-        number_prop("Line number of the symbol (0-indexed)", None),
+        number_prop("Line number of the symbol (1-based)", None),
     );
     properties.insert(
         "includeReferences".to_string(),
@@ -517,7 +518,7 @@ fn analyze_complexity_tool() -> Tool {
     properties.insert(
         "line".to_string(),
         number_prop(
-            "Optional line number to analyze a specific function (0-indexed)",
+            "Optional line number to analyze a specific function (1-based)",
             None,
         ),
     );
@@ -707,7 +708,7 @@ fn traverse_graph_tool() -> Tool {
     properties.insert(
         "line".to_string(),
         number_prop(
-            "0-based line number of the symbol. Use with uri to identify the starting symbol.",
+            "1-based line number of the symbol. Use with uri to identify the starting symbol.",
             None,
         ),
     );
@@ -814,7 +815,7 @@ fn get_callers_tool() -> Tool {
     properties.insert(
         "line".to_string(),
         number_prop(
-            "0-based line number of the function. Use with uri to identify the function.",
+            "1-based line number of the function. Use with uri to identify the function.",
             None,
         ),
     );
@@ -847,7 +848,7 @@ fn get_callees_tool() -> Tool {
     properties.insert(
         "line".to_string(),
         number_prop(
-            "0-based line number of the function. Use with uri to identify the function.",
+            "1-based line number of the function. Use with uri to identify the function.",
             None,
         ),
     );
@@ -880,7 +881,7 @@ fn get_detailed_symbol_tool() -> Tool {
     properties.insert(
         "line".to_string(),
         number_prop(
-            "0-based line number of the symbol. Use with uri to identify the symbol.",
+            "1-based line number of the symbol. Use with uri to identify the symbol.",
             None,
         ),
     );
@@ -1219,6 +1220,51 @@ fn index_directory_tool() -> Tool {
             schema_type: "object".to_string(),
             properties: Some(properties),
             required: Some(vec!["path".to_string()]),
+        },
+    }
+}
+
+fn prune_stale_indexes_tool() -> Tool {
+    let mut properties = HashMap::new();
+    properties.insert(
+        "dryRun".to_string(),
+        boolean_prop(
+            "Inspect and report candidates without deleting any RocksDB keys or directories (default: true).",
+            true,
+        ),
+    );
+    properties.insert(
+        "includeMissing".to_string(),
+        boolean_prop(
+            "Include missing non-worktree repositories (default: false). Active workspaces, unmounted drives, and non-empty memory/ remain protected.",
+            false,
+        ),
+    );
+    properties.insert(
+        "includeWithMemory".to_string(),
+        boolean_prop(
+            "Allow pruning entries whose projects/<slug>/memory/ directory is non-empty (default: false).",
+            false,
+        ),
+    );
+    properties.insert(
+        "slugs".to_string(),
+        array_prop(
+            "Optional list of explicit project slugs to inspect/prune. Required to remove orphaned projects/<slug>/ directories without a _registry:<slug> entry.",
+            "string",
+        ),
+    );
+
+    Tool {
+        name: "codegraph_prune_stale_indexes".to_string(),
+        description: Some(
+            "Inspect or prune stale project indexes from the shared graph.db and ~/.codegraph/projects/. Defaults to dryRun=true (no mutations). Protects active workspaces, unmounted/offline drive roots, unsafe slugs, and non-empty memory/ directories unless includeWithMemory=true. Orphaned projects/<slug>/ directories without _registry:<slug> require explicit confirmation via slugs."
+                .to_string(),
+        ),
+        input_schema: ToolInputSchema {
+            schema_type: "object".to_string(),
+            properties: Some(properties),
+            required: None,
         },
     }
 }
@@ -1664,9 +1710,15 @@ fn search_by_pattern_tool() -> Tool {
             "Search code using regex patterns across function bodies, signatures, names, and \
              docstrings. USE WHEN: finding specific code patterns (e.g., 'unwrap\\(\\)' calls, \
              SQL queries, error handling patterns). More precise than symbol_search when you know \
-             the exact pattern. Returns matches with node_id, name, kind, path, line range, \
-             matched_in (which scope matched), matched_text (snippet up to 200 chars), and \
-             signature."
+             the exact pattern. Use scope='function_body' (canonical) or 'any' to search bodies: \
+             indexed body_prefix (1024 bytes) is checked first, with cached on-disk fallback to \
+             the full symbol line range when body_prefix did not match and is truncated (near/at \
+             1024 bytes) or missing on a function with a valid path and line range. Returns \
+             matches (node_id, name, kind, path, line_start, line_end, matched_in, matched_text \
+             snippet centered around the match, ~200 chars, signature), total_matches, has_more \
+             (true when total_matches > limit), disk_fallback_scanned, unreadable_truncated_nodes, \
+             and optional truncated_warning (set when some long/unindexed bodies could not be \
+             verified on disk — verify with rg or read_file if present)."
                 .to_string(),
         ),
         input_schema: ToolInputSchema {
@@ -1728,14 +1780,14 @@ mod tests {
     #[test]
     fn test_get_all_tools_count() {
         let tools = get_all_tools();
-        // Analysis: 11, Search: 8, Navigation: 3, Memory: 7, Dead Imports: 1, Ops: 1, Admin: 3, Docs: 7, PR: 1 = 42 community tools
+        // Analysis: 11, Search: 8, Navigation: 3, Memory: 7, Dead Imports: 1, Ops: 1, Admin: 4, Docs: 7, PR: 1 = 43 community tools
         // (12 premium tools moved to pro edition: scan_security, analyze_coupling, find_unused_code,
         //  find_duplicates, find_similar, cluster_symbols, compare_symbols, cross_project_search,
         //  mine_git_history, mine_git_history_for_file, search_git_history)
         assert_eq!(
             tools.len(),
-            42,
-            "Expected 42 community tools, got {}",
+            43,
+            "Expected 43 community tools, got {}",
             tools.len()
         );
     }

@@ -27,6 +27,34 @@ const BM25_WEIGHT: f32 = 0.4;
 /// Weight for semantic similarity score in hybrid search (0-1)
 const SEMANTIC_WEIGHT: f32 = 0.6;
 
+/// Tracks symbol vectors inserted, updated, or removed since the last flush.
+#[derive(Default)]
+struct VectorDelta {
+    dirty: HashSet<NodeId>,
+    deleted: HashSet<NodeId>,
+}
+
+impl VectorDelta {
+    fn mark_dirty(&mut self, id: NodeId) {
+        self.deleted.remove(&id);
+        self.dirty.insert(id);
+    }
+
+    fn mark_deleted(&mut self, id: NodeId) {
+        self.dirty.remove(&id);
+        self.deleted.insert(id);
+    }
+
+    fn clear(&mut self) {
+        self.dirty.clear();
+        self.deleted.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.dirty.is_empty() && self.deleted.is_empty()
+    }
+}
+
 /// AI Query Engine for fast code exploration.
 pub struct QueryEngine {
     /// Reference to the code graph
@@ -43,6 +71,8 @@ pub struct QueryEngine {
     vector_engine: Arc<RwLock<Option<Arc<VectorEngine>>>>,
     /// Symbol embeddings: NodeId -> 768-dim vector (Jina Code V2)
     symbol_vectors: Arc<RwLock<HashMap<NodeId, Vec<f32>>>>,
+    /// Pending symbol vector mutations since the last successful persistence flush
+    vector_delta: Arc<std::sync::Mutex<VectorDelta>>,
     /// Symbol text used for embedding (for rebuilding)
     symbol_texts: Arc<RwLock<HashMap<NodeId, String>>>,
     /// Embed full function body (true) or just name+signature (false, default)
@@ -310,6 +340,65 @@ fn store_vectors(
     Ok(true)
 }
 
+/// Delete `ids` (`vec:{node_id}`) from a project's vector set, returning
+/// whether the deletes were applied.
+///
+/// Mirrors [`store_vectors`]: refuses to touch a set unless this `stamp`
+/// already owns it, and deletes in chunks of [`STORE_BATCH_VECTORS`].
+fn delete_vectors(
+    backend: &mut NamespacedBackend,
+    ids: &[NodeId],
+    stamp: &str,
+) -> std::result::Result<bool, String> {
+    use codegraph::storage::BatchOperation;
+    use codegraph::StorageBackend;
+
+    if project_owner(backend)?.as_deref() != Some(stamp.as_bytes()) {
+        return Ok(false);
+    }
+
+    let mut batch: Vec<BatchOperation> = Vec::with_capacity(STORE_BATCH_VECTORS.min(ids.len()));
+    for &node_id in ids {
+        batch.push(BatchOperation::Delete {
+            key: format!("{VECTOR_KEY_PREFIX}{node_id}").into_bytes(),
+        });
+        if batch.len() == STORE_BATCH_VECTORS {
+            backend
+                .write_batch(std::mem::take(&mut batch))
+                .map_err(|e| format!("Failed to delete symbol vectors: {e}"))?;
+            batch.reserve(STORE_BATCH_VECTORS);
+        }
+    }
+    if !batch.is_empty() {
+        backend
+            .write_batch(batch)
+            .map_err(|e| format!("Failed to delete symbol vectors: {e}"))?;
+    }
+    Ok(true)
+}
+
+/// Apply pending dirty puts and deleted-key prunes to `backend` for `stamp`.
+///
+/// Returns `Ok(true)` only when changes were written; empty deltas or sets not
+/// owned by `stamp` return `Ok(false)` so callers keep pending state intact.
+fn apply_vector_delta(
+    backend: &mut NamespacedBackend,
+    dirty: &HashMap<NodeId, Vec<f32>>,
+    deleted: &[NodeId],
+    stamp: &str,
+) -> std::result::Result<bool, String> {
+    if dirty.is_empty() && deleted.is_empty() {
+        return Ok(false);
+    }
+    if !dirty.is_empty() && !store_vectors(backend, dirty, stamp)? {
+        return Ok(false);
+    }
+    if !deleted.is_empty() && !delete_vectors(backend, deleted, stamp)? {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Read a project's persisted vectors, but only when they were built from
 /// `stamp`.
 ///
@@ -411,6 +500,7 @@ impl QueryEngine {
             callee_index: Arc::new(RwLock::new(HashMap::new())),
             vector_engine: Arc::new(RwLock::new(None)),
             symbol_vectors: Arc::new(RwLock::new(HashMap::new())),
+            vector_delta: Arc::new(std::sync::Mutex::new(VectorDelta::default())),
             symbol_texts: Arc::new(RwLock::new(HashMap::new())),
             full_body_embedding: std::sync::atomic::AtomicBool::new(true),
             // On by default: run-together identifiers are the common case in
@@ -608,6 +698,11 @@ impl QueryEngine {
     /// Called after MemoryManager initialization provides the engine.
     pub async fn set_vector_engine(&self, engine: Arc<VectorEngine>) {
         *self.vector_engine.write().await = Some(engine);
+    }
+
+    /// Returns whether a vector engine is currently attached.
+    pub async fn has_vector_engine(&self) -> bool {
+        self.vector_engine.read().await.is_some()
     }
 
     /// Take the whole-workspace embedding turn, waiting for a pass already
@@ -823,7 +918,19 @@ impl QueryEngine {
         }
 
         let count = symbol_vecs.len();
-        *self.symbol_vectors.write().await = symbol_vecs;
+        {
+            let mut current = self.symbol_vectors.write().await;
+            let mut delta = self.lock_vector_delta();
+            for &old_id in current.keys() {
+                if !symbol_vecs.contains_key(&old_id) {
+                    delta.mark_deleted(old_id);
+                }
+            }
+            for &new_id in symbol_vecs.keys() {
+                delta.mark_dirty(new_id);
+            }
+            *current = symbol_vecs;
+        }
         *self.symbol_texts.write().await = node_ids.into_iter().zip(texts).collect();
         tracing::info!(
             "[QueryEngine] Built {} symbol vectors in {:?}",
@@ -918,8 +1025,11 @@ impl QueryEngine {
             match engine.embed_batch(&chunk_refs) {
                 Ok(vectors) => {
                     let mut symbol_vecs = self.symbol_vectors.write().await;
+                    let mut delta = self.lock_vector_delta();
                     for (i, vec) in vectors.into_iter().enumerate() {
-                        symbol_vecs.insert(node_ids[pos + i], vec);
+                        let node_id = node_ids[pos + i];
+                        symbol_vecs.insert(node_id, vec);
+                        delta.mark_dirty(node_id);
                     }
                     embedded += end - pos;
                 }
@@ -977,7 +1087,58 @@ impl QueryEngine {
         );
     }
 
-    /// Persist symbol vectors to RocksDB alongside the graph.
+    fn lock_vector_delta(&self) -> std::sync::MutexGuard<'_, VectorDelta> {
+        self.vector_delta.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn has_pending_vector_delta(&self) -> bool {
+        !self.lock_vector_delta().is_empty()
+    }
+
+    /// Flush pending dirty/deleted symbol vectors to `backend` for `stamp`.
+    ///
+    /// Callers must hold a read guard on `symbol_vectors` so mutations cannot
+    /// race between snapshotting and clearing `vector_delta`. Returns
+    /// `Ok(Some((upserted, deleted)))` only after writes succeed and those IDs
+    /// are cleared; skips and errors leave pending state intact.
+    fn flush_vector_delta_to_backend(
+        &self,
+        vecs: &HashMap<NodeId, Vec<f32>>,
+        backend: &mut NamespacedBackend,
+        stamp: &str,
+    ) -> std::result::Result<Option<(usize, usize)>, String> {
+        let (dirty_entries, deleted_ids) = {
+            let delta = self.lock_vector_delta();
+            if delta.is_empty() {
+                return Ok(None);
+            }
+            let dirty_entries: HashMap<NodeId, Vec<f32>> = delta
+                .dirty
+                .iter()
+                .filter_map(|&id| vecs.get(&id).map(|v| (id, v.clone())))
+                .collect();
+            let deleted_ids: Vec<NodeId> = delta.deleted.iter().copied().collect();
+            (dirty_entries, deleted_ids)
+        };
+        if dirty_entries.is_empty() && deleted_ids.is_empty() {
+            return Ok(None);
+        }
+
+        if !apply_vector_delta(backend, &dirty_entries, &deleted_ids, stamp)? {
+            return Ok(None);
+        }
+
+        let mut delta = self.lock_vector_delta();
+        for id in dirty_entries.keys() {
+            delta.dirty.remove(id);
+        }
+        for id in &deleted_ids {
+            delta.deleted.remove(id);
+        }
+        Ok(Some((dirty_entries.len(), deleted_ids.len())))
+    }
+
+    /// Persist pending symbol vector changes to RocksDB alongside the graph.
     ///
     /// Each vector is stored as key `vec:{node_id}` → binary `[f32]`
     /// (little-endian), stamped with the [`embed_text_id`] they were built
@@ -987,15 +1148,32 @@ impl QueryEngine {
             return Ok(());
         };
         let vecs = self.symbol_vectors.read().await;
-        if vecs.is_empty() {
+        if !self.has_pending_vector_delta() {
             return Ok(());
         }
 
-        if !Self::save_vectors_map(slug, &vecs, true, &stamp)? {
-            tracing::debug!(
-                "[QueryEngine] Not persisting symbol vectors for '{slug}': the project belongs to \
-                 different embed text and only a rebuild may take it over"
-            );
+        let db_path = crate::memory::shared_graph_db_path().map_err(|e| format!("{e}"))?;
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create ~/.codegraph: {e}"))?;
+        }
+
+        let rocks = crate::memory::open_shared_graph_db(&db_path)
+            .map_err(|e| format!("Failed to open graph.db: {e}"))?;
+        let mut namespaced = NamespacedBackend::new(Box::new(rocks), slug);
+
+        match self.flush_vector_delta_to_backend(&vecs, &mut namespaced, &stamp)? {
+            Some((upserted, deleted)) => tracing::info!(
+                "[QueryEngine] Saved symbol vector delta to graph.db (namespace: {}, embed text: {}, {} upserted, {} deleted)",
+                slug,
+                stamp,
+                upserted,
+                deleted
+            ),
+            None => tracing::debug!(
+                "[QueryEngine] Not persisting symbol vectors for '{slug}': empty delta or \
+                 project belongs to different embed text"
+            ),
         }
         Ok(())
     }
@@ -1130,6 +1308,7 @@ impl QueryEngine {
         let loaded = entries.len();
         let mut symbol_vecs = self.symbol_vectors.write().await;
         symbol_vecs.extend(entries);
+        self.lock_vector_delta().clear();
 
         tracing::info!(
             "[QueryEngine] Loaded {} symbol vectors from graph.db (namespace: {}, embed text: {})",
@@ -1166,9 +1345,12 @@ impl QueryEngine {
             .collect();
 
         // Only remove vectors for nodes that are actually gone from the graph
+        let mut delta = self.lock_vector_delta();
         for node_id in &stale_ids {
             if graph.get_node(*node_id).is_err() {
-                symbol_vecs.remove(node_id);
+                if symbol_vecs.remove(node_id).is_some() {
+                    delta.mark_deleted(*node_id);
+                }
                 symbol_texts.remove(node_id);
                 removed += 1;
             }
@@ -1274,9 +1456,12 @@ impl QueryEngine {
             Ok(vectors) => {
                 let mut symbol_vecs = self.symbol_vectors.write().await;
                 let mut symbol_texts = self.symbol_texts.write().await;
+                let mut delta = self.lock_vector_delta();
                 for (i, vec) in vectors.into_iter().enumerate() {
-                    symbol_vecs.insert(node_ids[i], vec);
-                    symbol_texts.insert(node_ids[i], texts[i].clone());
+                    let node_id = node_ids[i];
+                    symbol_vecs.insert(node_id, vec);
+                    symbol_texts.insert(node_id, texts[i].clone());
+                    delta.mark_dirty(node_id);
                 }
                 tracing::info!(
                     "[QueryEngine] Re-embedded {} symbols from {}",
@@ -1308,8 +1493,21 @@ impl QueryEngine {
 
         let mut vecs = self.symbol_vectors.write().await;
         let before = vecs.len();
-        vecs.retain(|id, _| live.contains(id));
+        let mut removed_ids = Vec::new();
+        vecs.retain(|id, _| {
+            let keep = live.contains(id);
+            if !keep {
+                removed_ids.push(*id);
+            }
+            keep
+        });
         let removed = before - vecs.len();
+        if !removed_ids.is_empty() {
+            let mut delta = self.lock_vector_delta();
+            for id in removed_ids {
+                delta.mark_deleted(id);
+            }
+        }
         drop(vecs);
 
         if removed > 0 {
@@ -4789,5 +4987,206 @@ mod tests {
         let without = QueryEngine::build_embed_text(&node, 0, "getUserById", false, false, &graph);
         assert!(without.starts_with("getUserById"), "got: {without}");
         assert!(!without.contains("get user by id"));
+    }
+
+    fn write_synthetic_static_model(dir: &std::path::Path) {
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"normalize":true,"hidden_dim":4}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"WhitespaceSplit"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"<unk>":0,"hello":1},"unk_token":"<unk>"}}"#,
+        )
+        .unwrap();
+
+        let header = br#"{"embeddings":{"dtype":"F32","shape":[2,4],"data_offsets":[0,32]}}"#;
+        let weights: [f32; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut safetensors = Vec::with_capacity(8 + header.len() + 32);
+        safetensors.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        safetensors.extend_from_slice(header);
+        for value in weights {
+            safetensors.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(dir.join("model.safetensors"), safetensors).unwrap();
+    }
+
+    #[tokio::test]
+    async fn has_vector_engine_tracks_attachment() {
+        let (engine, _) = create_test_engine().await;
+        assert!(!engine.has_vector_engine().await);
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_synthetic_static_model(tmp.path());
+        let vec_engine = Arc::new(
+            VectorEngine::with_static_model(tmp.path()).expect("load synthetic static model"),
+        );
+        engine.set_vector_engine(vec_engine).await;
+        assert!(engine.has_vector_engine().await);
+    }
+
+    #[tokio::test]
+    async fn flush_vector_delta_writes_only_dirty_prunes_deleted_and_clears() {
+        let (engine, _) = create_test_engine().await;
+        let stamp = embed_text_id(MODEL_A, true, true);
+        let mut ns = claimed(&stamp);
+        store_vectors(&mut ns, &vectors(&[1, 2, 3]), &stamp).unwrap();
+
+        {
+            let mut vecs = engine.symbol_vectors.write().await;
+            vecs.insert(1, vec![10.0, 0.5]);
+            vecs.insert(3, vec![30.0, 0.5]);
+            vecs.insert(4, vec![40.0, 0.5]);
+            let mut delta = engine.lock_vector_delta();
+            delta.mark_dirty(1);
+            delta.mark_dirty(4);
+            delta.mark_deleted(2);
+        }
+
+        let vecs = engine.symbol_vectors.read().await;
+        assert_eq!(
+            engine
+                .flush_vector_delta_to_backend(&vecs, &mut ns, &stamp)
+                .unwrap(),
+            Some((2, 1))
+        );
+        assert_eq!(stored_ids(&ns), vec![1, 3, 4]);
+        let stored: HashMap<NodeId, Vec<f32>> =
+            read_vectors(&ns, &stamp).unwrap().into_iter().collect();
+        assert_eq!(stored[&1], vec![10.0, 0.5]);
+        assert_eq!(stored[&3], vec![3.0, 0.5], "clean key must not be rewritten");
+        assert_eq!(stored[&4], vec![40.0, 0.5]);
+        assert!(!engine.has_pending_vector_delta());
+        assert_eq!(
+            engine
+                .flush_vector_delta_to_backend(&vecs, &mut ns, &stamp)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_vector_delta_preserves_state_when_skipped_or_empty() {
+        let (engine, _) = create_test_engine().await;
+        let stamp = embed_text_id(MODEL_A, true, true);
+        let foreign_stamp = embed_text_id(MODEL_B, true, true);
+        let mut empty_ns = claimed(&stamp);
+
+        {
+            let vecs = engine.symbol_vectors.read().await;
+            assert_eq!(
+                engine
+                    .flush_vector_delta_to_backend(&vecs, &mut empty_ns, &stamp)
+                    .unwrap(),
+                None
+            );
+        }
+
+        {
+            let mut vecs = engine.symbol_vectors.write().await;
+            vecs.insert(1, vec![1.0, 0.5]);
+            let mut delta = engine.lock_vector_delta();
+            delta.mark_dirty(1);
+            delta.mark_deleted(2);
+        }
+
+        let mut unclaimed = namespace();
+        let mut foreign = claimed(&foreign_stamp);
+        store_vectors(&mut foreign, &vectors(&[2]), &foreign_stamp).unwrap();
+
+        {
+            let vecs = engine.symbol_vectors.read().await;
+            assert_eq!(
+                engine
+                    .flush_vector_delta_to_backend(&vecs, &mut unclaimed, &stamp)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                engine
+                    .flush_vector_delta_to_backend(&vecs, &mut foreign, &stamp)
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(stored_ids(&unclaimed), Vec::<NodeId>::new());
+        assert_eq!(stored_ids(&foreign), vec![2]);
+
+        // No vector engine attached -> save_symbol_vectors skips and preserves delta.
+        engine.save_symbol_vectors(UNWATCHED).await.unwrap();
+        let delta = engine.lock_vector_delta();
+        assert_eq!(delta.dirty, HashSet::from([1]));
+        assert_eq!(delta.deleted, HashSet::from([2]));
+    }
+
+    #[tokio::test]
+    async fn vector_mutations_track_dirty_and_deleted_ids() {
+        let (engine, graph) = create_test_engine().await;
+        let (keep_id, removed_id) = {
+            let mut g = graph.write().await;
+            let keep = g
+                .add_node(
+                    NodeType::Function,
+                    PropertyMap::new()
+                        .with("name", "keep_fn")
+                        .with("path", "/src/keep.rs"),
+                )
+                .unwrap();
+            let removed = g
+                .add_node(
+                    NodeType::Function,
+                    PropertyMap::new()
+                        .with("name", "removed_fn")
+                        .with("path", "/src/removed.rs"),
+                )
+                .unwrap();
+            g.delete_node(removed).unwrap();
+            (keep, removed)
+        };
+
+        let orphan_id: NodeId = 999;
+        let stamp = embed_text_id(MODEL_A, true, true);
+        let mut ns = claimed(&stamp);
+        store_vectors(&mut ns, &vectors(&[keep_id, removed_id, orphan_id]), &stamp).unwrap();
+
+        {
+            let mut vecs = engine.symbol_vectors.write().await;
+            vecs.insert(keep_id, vec![1.0, 0.0]);
+            vecs.insert(removed_id, vec![0.0, 1.0]);
+        }
+        engine.remove_file_vectors("/src/removed.rs").await;
+        {
+            let delta = engine.lock_vector_delta();
+            assert!(delta.dirty.is_empty());
+            assert_eq!(delta.deleted, HashSet::from([removed_id]));
+        }
+
+        engine
+            .symbol_vectors
+            .write()
+            .await
+            .insert(orphan_id, vec![0.5, 0.5]);
+        engine.prune_orphan_vectors().await;
+        {
+            let mut delta = engine.lock_vector_delta();
+            assert_eq!(delta.deleted, HashSet::from([removed_id, orphan_id]));
+            delta.mark_dirty(orphan_id);
+            assert!(!delta.deleted.contains(&orphan_id));
+            assert!(delta.dirty.contains(&orphan_id));
+            delta.mark_deleted(orphan_id);
+            assert!(!delta.dirty.contains(&orphan_id));
+            assert!(delta.deleted.contains(&orphan_id));
+        }
+
+        let vecs = engine.symbol_vectors.read().await;
+        assert_eq!(
+            engine
+                .flush_vector_delta_to_backend(&vecs, &mut ns, &stamp)
+                .unwrap(),
+            Some((0, 2))
+        );
+        assert_eq!(stored_ids(&ns), vec![keep_id]);
+        assert!(!engine.has_pending_vector_delta());
     }
 }
